@@ -1,5 +1,8 @@
 # PRRover
 
+[![CI](https://github.com/SamuelOshin/code_reviewer_agent_a2a/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelOshin/code_reviewer_agent_a2a/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 An AI code review agent for GitHub Pull Requests. It combines regex rules with LLM
 analysis to report security, performance and best-practice findings, and it fails
 closed: a review that did not fully run never says "approve".
