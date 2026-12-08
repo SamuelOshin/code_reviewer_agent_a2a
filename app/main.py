@@ -63,7 +63,7 @@ async def lifespan(app: FastAPI):
     # Store in app state
     app.state.jsonrpc_handler = jsonrpc_handler
     app.state.code_analyzer = CodeAnalyzerService()
-    app.state.message_handler = MessageHandler()
+    app.state.message_handler = MessageHandler(analyzer=app.state.code_analyzer)
     
     logger.info(f"Registered {len(jsonrpc_handler.list_methods())} JSON-RPC methods")
     logger.info("Application startup complete")

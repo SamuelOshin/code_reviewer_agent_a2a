@@ -11,11 +11,14 @@ Main service that orchestrates the complete code review process:
 6. Build comprehensive CodeAnalysisResult
 """
 
+import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Generic, TypeVar
+from urllib.parse import urlparse
 
 from app.core.config import settings
 from app.core.errors import new_error_id, pr_ref
@@ -33,7 +36,12 @@ from app.models.analysis import (
 )
 from app.models.github import PullRequest, PullRequestFile
 from app.services.github_mcp import GitHubMCPService
-from app.services.llm_service import MAX_DIFF_CHARS, LLMService, PartialFindingsError
+from app.services.llm_service import (
+    MAX_DIFF_CHARS,
+    LLMService,
+    PartialFindingsError,
+    capture_llm_telemetry,
+)
 from app.utils.diff_chunker import chunk_diff
 from app.utils.diff_parser import DiffParser, FileDiff
 from app.utils.performance_rules import PerformanceChecker
@@ -46,6 +54,17 @@ IssueT = TypeVar("IssueT")
 # Fixed texts for a throttled model (P1-22). No exception text, no provider name.
 RETRY_LATER_TEXT = "wait a few minutes and run the review again."
 RATE_LIMITED_TEXT = f"the model was rate-limited; {RETRY_LATER_TEXT}"
+# Cap per-role LLM findings to bound deduplication and PR comment size (P2-10)
+MAX_LLM_FINDINGS_PER_ROLE = 100
+SEVERITY_RANK: dict[Severity, int] = {
+    Severity.CRITICAL: 4,
+    Severity.HIGH: 3,
+    Severity.MEDIUM: 2,
+    Severity.LOW: 1,
+    Severity.INFO: 0,
+}
+_TITLE_STRIP_PUNCT = ".,;:!?()[]{}\"'"
+_MAX_PATCHLESS_LISTED = 5
 # Clock for the review time budget (P2-07); tests replace it
 _clock = time.monotonic
 
@@ -122,11 +141,16 @@ class _LLMStep(Generic[IssueT]):
 
 class CodeAnalyzerService:
     """Main code analysis orchestration service"""
-    
-    def __init__(self):
-        self.llm_service = LLMService()
+
+    def __init__(
+        self,
+        llm_service: LLMService | None = None,
+        github_service_factory: Callable[[], GitHubMCPService] | None = None,
+    ) -> None:
+        self.llm_service = llm_service if llm_service is not None else LLMService()
+        self._github_service_factory = github_service_factory
         logger.info("CodeAnalyzerService initialized")
-    
+
     async def analyze_pr(self, pr_url: str) -> CodeAnalysisResult:
         """
         Analyze a GitHub Pull Request
@@ -138,202 +162,281 @@ class CodeAnalyzerService:
             Complete CodeAnalysisResult with all findings and recommendations
             
         Raises:
-            AnalysisError: If analysis fails
+            AnalysisError: If an unexpected internal error occurs
             GitHubMCPError: If GitHub data fetch fails
-            LLMError: If LLM analysis fails
+            LLMError: If a pre-step LLM error is raised outside the step handlers
         """
-        start_time = time.time()
-        
+        start_time = time.monotonic()
+
         try:
             logger.info(f"Starting analysis for PR: {pr_url!r:.200}")
-            
+
             # Step 1: Fetch PR data from GitHub
             logger.info("Step 1: Fetching PR data from GitHub...")
             pr_data, diff_content, files = await self._fetch_pr_data(pr_url)
             logger.info(f"PR data fetched successfully: PR#{pr_data.number}")
-            
-            # Step 2: Parse diff content
-            logger.info("Step 2: Parsing diff content...")
-            parsed_diffs = DiffParser.parse(diff_content)
-            logger.info(f"Parsed {len(parsed_diffs)} file diffs")
-            
-            # Step 3: Prepare file changes for analysis
-            logger.info("Step 3: Preparing file changes...")
-            file_changes = self._prepare_file_changes(parsed_diffs)
-            logger.info(f"Prepared {len(file_changes)} file changes")
-            
-            # Step 4: Run rule-based checks (fast, synchronous)
-            logger.info("Step 4: Running rule-based checks...")
-            rule_security_issues = SecurityChecker.check(file_changes)
-            rule_performance_issues = PerformanceChecker.check(file_changes)
-            
-            logger.info(f"Rule-based checks: {len(rule_security_issues)} security, {len(rule_performance_issues)} performance issues")
-            
-            # Step 5: Run LLM-powered analysis (slower, comprehensive). A failed step
-            # keeps the rule findings and marks the review incomplete (P1-06, F-03).
-            incomplete_reasons: list[str] = []
-            # P2-07: the LLM reviews the whole diff in chunks of MAX_DIFF_CHARS, up to
-            # LLM_MAX_DIFF_CHUNKS; anything past the cap is reported, never dropped quietly
-            chunked = chunk_diff(diff_content, MAX_DIFF_CHARS, settings.LLM_MAX_DIFF_CHUNKS)
-            diff_chars_total = chunked.chars_total
-            if len(chunked.chunks) > 1:
-                logger.info(
-                    f"Diff split into {len(chunked.chunks)} parts for the LLM "
-                    f"({chunked.chars_reviewed:,} of {chunked.chars_total:,} characters)"
-                )
 
-            # Chunk by chunk, each through all three steps, so a time-budget stop leaves
-            # every step at the same coverage (P2-07)
-            steps = [
-                _LLMStep("Security analysis", lambda c: self.llm_service.analyze_security(c, files)),
-                _LLMStep("Performance analysis", lambda c: self.llm_service.analyze_performance(c, files)),
-                _LLMStep("Best practices analysis", lambda c: self.llm_service.analyze_best_practices(c, files)),
-            ]
-            deadline = _clock() + settings.LLM_REVIEW_BUDGET_SECONDS
-            parts_sent = 0
-            # Parts at least one step succeeded on; only these count as coverage (P2-07)
-            reviewed_parts: set[int] = set()
-            out_of_time = False
-            all_rate_limited = False
-            for index, chunk in enumerate(chunked.chunks):
-                if all(step.rate_limited for step in steps):
-                    all_rate_limited = True  # every step has stopped
-                    break
-                # The first part always runs; later ones only while the budget lasts
-                if index and _clock() >= deadline:
-                    out_of_time = True
-                    break
-                succeeded_before = sum(step.succeeded for step in steps)
-                for step in steps:
-                    await step.run(chunk)
-                parts_sent += 1
-                if sum(step.succeeded for step in steps) > succeeded_before:
-                    reviewed_parts.add(index)
-            reviewed = sum(chunked.chunk_chars[i] for i in reviewed_parts)
-            diff_truncated = reviewed < chunked.chars_total
-            # With no limit hit and no part reviewed, each step's own "failed" reason
-            # already says nothing ran, so there is no coverage to state
-            limit_hit = chunked.capped or out_of_time or all_rate_limited
-            if diff_truncated and (limit_hit or reviewed_parts):
-                # One statement of coverage, from what actually ran (P2-07)
-                limits = []
-                if chunked.capped:
-                    limits.append("the LLM_MAX_DIFF_CHUNKS limit")
-                if all_rate_limited:
-                    limits.append("the model being rate-limited")
-                if out_of_time:
-                    limits.append("the review time limit (LLM_REVIEW_BUDGET_SECONDS)")
-                    logger.warning(
-                        f"LLM review time budget ran out after {parts_sent} of "
-                        f"{len(chunked.chunks)} diff parts"
-                    )
-                causes = [f"stopped by {' and '.join(limits)}"] if limits else []
-                failed_parts = parts_sent - len(reviewed_parts)
-                if failed_parts:
-                    causes.append(f"no step succeeded on {failed_parts} part(s)")
-                not_fully = chunked.files_total - chunked.files_fully_reviewed(reviewed_parts)
-                incomplete_reasons.append(
-                    f"The diff is {chunked.chars_total:,} characters in "
-                    f"{chunked.files_total} file(s); the LLM reviewed {reviewed:,} of them "
-                    f"({len(reviewed_parts)} of {chunked.chunks_needed} diff parts, "
-                    f"{'; '.join(causes)}), and {not_fully} file(s) were not fully "
-                    f"reviewed by the LLM. Rule-based checks covered the whole diff."
-                )
+            # Steps 2-4: Parse diff and run rule-based checks off the event loop
+            logger.info("Step 2-4: Parsing diff and running rule-based checks...")
             (
-                (llm_security_issues, security_ran, security_limited),
-                (llm_performance_issues, performance_ran, performance_limited),
-                (llm_best_practice_issues, best_practices_ran, best_practices_limited),
-            ) = (step.finish(parts_sent, incomplete_reasons) for step in steps)
-
-            logger.info(f"LLM analysis: {len(llm_security_issues)} security, {len(llm_performance_issues)} performance, {len(llm_best_practice_issues)} best practice issues")
-            
-            # Step 6: Merge and deduplicate findings
-            all_security_issues = self._merge_security_issues(rule_security_issues, llm_security_issues)
-            all_performance_issues = self._merge_performance_issues(rule_performance_issues, llm_performance_issues)
-            all_best_practice_issues = self._merge_best_practice_issues(llm_best_practice_issues)
-            
-            # Step 7: Calculate risk level
-            risk_level = self._calculate_risk_level(all_security_issues, all_performance_issues)
-            
-            # P1-22: whether every findings step failed because the model was
-            # rate-limited. Decided from the steps alone, whatever the summary step does.
-            steps_ran = security_ran or performance_ran or best_practices_ran
-            # P1-23: from each step's own flag, not a count of reasons, so adding or
-            # removing a step cannot break it
-            step_rate_limited = (security_limited, performance_limited, best_practices_limited)
-            all_steps_rate_limited = not steps_ran and all(step_rate_limited)
-
-            # Step 8: Generate executive summary. A provider failure here loses only
-            # the prose, so fall back to a plain summary and mark the review incomplete.
-            try:
-                executive_summary = await self.llm_service.generate_summary(
-                    pr_title=pr_data.title,
-                    pr_author=pr_data.user.login if pr_data.user else "unknown",
-                    pr_description=pr_data.body or "",
-                    security_issues=all_security_issues,
-                    performance_issues=all_performance_issues,
-                    best_practice_issues=all_best_practice_issues,
-                    total_additions=pr_data.additions,
-                    total_deletions=pr_data.deletions,
-                    changed_files=pr_data.changed_files
-                )
-            except LLMError as e:
-                logger.error(f"Summary generation failed, using fallback: {type(e).__name__}")
-                if isinstance(e, LLMRateLimitError):
-                    incomplete_reasons.append(f"Summary generation failed: {RATE_LIMITED_TEXT}")
-                else:
-                    incomplete_reasons.append(f"Summary generation failed ({type(e).__name__}).")
-                executive_summary = (
-                    f"Automated summary unavailable. Found {len(all_security_issues)} security, "
-                    f"{len(all_performance_issues)} performance and "
-                    f"{len(all_best_practice_issues)} best practice issue(s)."
-                )
-            if all_steps_rate_limited:
-                # Lead with the cause, also when the summary call itself succeeded
-                executive_summary = (
-                    f"The model was rate-limited, so no analysis step ran; {RETRY_LATER_TEXT} "
-                    + executive_summary
-                )
-
-            # Step 9: Generate recommendations
-            recommendations = self._generate_recommendations(
-                all_security_issues,
-                all_performance_issues,
-                all_best_practice_issues
+                parsed_diffs,
+                file_changes,
+                rule_security_issues,
+                rule_performance_issues,
+            ) = await asyncio.to_thread(self._parse_and_check_rules, diff_content)
+            logger.info(
+                f"Parsed {len(parsed_diffs)} file diffs; prepared {len(file_changes)} file changes; "
+                f"rule checks found {len(rule_security_issues)} security, "
+                f"{len(rule_performance_issues)} performance issues"
             )
-            
-            # Step 10: Determine approval recommendation
+
+            # Fail closed on files GitHub returned without a diff patch (P2-12)
+            incomplete_reasons: list[str] = []
+            diff_files = {self._normalize_path(d.filename) for d in parsed_diffs} | {
+                self._normalize_path(d.old_filename) for d in parsed_diffs if d.old_filename
+            }
+            known_files = {self._normalize_path(f.filename) for f in files} | diff_files
+            patchless_files = [
+                f for f in files if not f.patch and self._normalize_path(f.filename) not in diff_files
+            ]
+            if patchless_files:
+                incomplete_reasons.append(self._format_patchless_reason(patchless_files))
+
+            # Step 5: Run LLM-powered analysis (concurrent per chunk). A failed step
+            # keeps the rule findings and marks the review incomplete (P1-06, F-03).
+            all_patchless = bool(patchless_files) and not diff_content.strip()
+            with capture_llm_telemetry() as telemetry:
+                if all_patchless:
+                    diff_chars_total = 0
+                    reviewed = 0
+                    diff_truncated = True
+                    llm_security_issues: list[SecurityIssue] = []
+                    llm_performance_issues: list[PerformanceIssue] = []
+                    llm_best_practice_issues: list[BestPracticeIssue] = []
+                    steps_ran = False
+                    all_steps_rate_limited = False
+                    all_security_issues = list(rule_security_issues)
+                    all_performance_issues = list(rule_performance_issues)
+                    all_best_practice_issues: list[BestPracticeIssue] = []
+                    executive_summary = (
+                        f"No textual diff was available to review; {len(patchless_files)} "
+                        f"changed file(s) had no patch from GitHub."
+                    )
+                else:
+                    # P2-07: the LLM reviews the whole diff in chunks of MAX_DIFF_CHARS, up to
+                    # LLM_MAX_DIFF_CHUNKS; anything past the cap is reported, never dropped quietly
+                    chunked = chunk_diff(diff_content, MAX_DIFF_CHARS, settings.LLM_MAX_DIFF_CHUNKS)
+                    diff_chars_total = chunked.chars_total
+                    if len(chunked.chunks) > 1:
+                        logger.info(
+                            f"Diff split into {len(chunked.chunks)} parts for the LLM "
+                            f"({chunked.chars_reviewed:,} of {chunked.chars_total:,} characters)"
+                        )
+
+                    # Chunk by chunk, running the three independent findings steps concurrently
+                    steps: list[_LLMStep[Any]] = [
+                        _LLMStep("Security analysis", lambda c: self.llm_service.analyze_security(c, files)),
+                        _LLMStep("Performance analysis", lambda c: self.llm_service.analyze_performance(c, files)),
+                        _LLMStep("Best practices analysis", lambda c: self.llm_service.analyze_best_practices(c, files)),
+                    ]
+                    deadline = _clock() + settings.LLM_REVIEW_BUDGET_SECONDS
+                    parts_sent = 0
+                    # Parts at least one step succeeded on; only these count as coverage (P2-07)
+                    reviewed_parts: set[int] = set()
+                    out_of_time = False
+                    all_rate_limited = False
+                    for index, chunk in enumerate(chunked.chunks):
+                        if all(step.rate_limited for step in steps):
+                            all_rate_limited = True  # every step has stopped
+                            break
+                        # The first part always runs; later ones only while the budget lasts
+                        if index and _clock() >= deadline:
+                            out_of_time = True
+                            break
+                        succeeded_before = sum(step.succeeded for step in steps)
+                        await asyncio.gather(*(step.run(chunk) for step in steps))
+                        parts_sent += 1
+                        if sum(step.succeeded for step in steps) > succeeded_before:
+                            reviewed_parts.add(index)
+                    reviewed = sum(chunked.chunk_chars[i] for i in reviewed_parts)
+                    diff_truncated = reviewed < chunked.chars_total
+                    # With no limit hit and no part reviewed, each step's own "failed" reason
+                    # already says nothing ran, so there is no coverage to state
+                    limit_hit = chunked.capped or out_of_time or all_rate_limited
+                    if diff_truncated and (limit_hit or reviewed_parts):
+                        # One statement of coverage, from what actually ran (P2-07)
+                        limits = []
+                        if chunked.capped:
+                            limits.append("the LLM_MAX_DIFF_CHUNKS limit")
+                        if all_rate_limited:
+                            limits.append("the model being rate-limited")
+                        if out_of_time:
+                            limits.append("the review time limit (LLM_REVIEW_BUDGET_SECONDS)")
+                            logger.warning(
+                                f"LLM review time budget ran out after {parts_sent} of "
+                                f"{len(chunked.chunks)} diff parts"
+                            )
+                        causes = [f"stopped by {' and '.join(limits)}"] if limits else []
+                        failed_parts = parts_sent - len(reviewed_parts)
+                        if failed_parts:
+                            causes.append(f"no step succeeded on {failed_parts} part(s)")
+                        not_fully = chunked.files_total - chunked.files_fully_reviewed(reviewed_parts)
+                        incomplete_reasons.append(
+                            f"The diff is {chunked.chars_total:,} characters in "
+                            f"{chunked.files_total} file(s); the LLM reviewed {reviewed:,} of them "
+                            f"({len(reviewed_parts)} of {chunked.chunks_needed} diff parts, "
+                            f"{'; '.join(causes)}), and {not_fully} file(s) were not fully "
+                            f"reviewed by the LLM. Rule-based checks covered the whole diff."
+                        )
+                    (
+                        (llm_security_issues, security_ran, security_limited),
+                        (llm_performance_issues, performance_ran, performance_limited),
+                        (llm_best_practice_issues, best_practices_ran, best_practices_limited),
+                    ) = (step.finish(parts_sent, incomplete_reasons) for step in steps)
+
+                    llm_security_issues = self._prepare_llm_findings(
+                        "Security analysis", llm_security_issues, known_files, incomplete_reasons
+                    )
+                    llm_performance_issues = self._prepare_llm_findings(
+                        "Performance analysis", llm_performance_issues, known_files, incomplete_reasons
+                    )
+                    llm_best_practice_issues = self._prepare_llm_findings(
+                        "Best practices analysis",
+                        llm_best_practice_issues,
+                        known_files,
+                        incomplete_reasons,
+                    )
+
+                    logger.info(
+                        f"LLM analysis: {len(llm_security_issues)} security, "
+                        f"{len(llm_performance_issues)} performance, "
+                        f"{len(llm_best_practice_issues)} best practice issues"
+                    )
+
+                    # Step 6: Merge and deduplicate findings
+                    all_security_issues = self._merge_security_issues(
+                        rule_security_issues, llm_security_issues, known_files=known_files
+                    )
+                    all_performance_issues = self._merge_performance_issues(
+                        rule_performance_issues, llm_performance_issues, known_files=known_files
+                    )
+                    all_best_practice_issues = self._merge_best_practice_issues(
+                        llm_best_practice_issues, known_files=known_files
+                    )
+
+                    # P1-22: whether every findings step failed because the model was
+                    # rate-limited. Decided from the steps alone, whatever the summary step does.
+                    steps_ran = security_ran or performance_ran or best_practices_ran
+                    step_rate_limited = (
+                        security_limited,
+                        performance_limited,
+                        best_practices_limited,
+                    )
+                    all_steps_rate_limited = not steps_ran and all(step_rate_limited)
+
+                    # Step 8: Generate executive summary. A provider failure here loses only
+                    # the prose, so fall back to a plain summary and mark the review incomplete.
+                    try:
+                        executive_summary = await self.llm_service.generate_summary(
+                            pr_title=pr_data.title,
+                            pr_author=pr_data.user.login if pr_data.user else "unknown",
+                            pr_description=pr_data.body or "",
+                            security_issues=all_security_issues,
+                            performance_issues=all_performance_issues,
+                            best_practice_issues=all_best_practice_issues,
+                            total_additions=pr_data.additions,
+                            total_deletions=pr_data.deletions,
+                            changed_files=pr_data.changed_files,
+                        )
+                    except LLMError as e:
+                        logger.error(f"Summary generation failed, using fallback: {type(e).__name__}")
+                        if isinstance(e, LLMRateLimitError):
+                            incomplete_reasons.append(f"Summary generation failed: {RATE_LIMITED_TEXT}")
+                        else:
+                            incomplete_reasons.append(f"Summary generation failed ({type(e).__name__}).")
+                        executive_summary = (
+                            f"Automated summary unavailable. Found {len(all_security_issues)} security, "
+                            f"{len(all_performance_issues)} performance and "
+                            f"{len(all_best_practice_issues)} best practice issue(s)."
+                        )
+                    if all_steps_rate_limited:
+                        # Lead with the cause, also when the summary call itself succeeded
+                        executive_summary = (
+                            f"The model was rate-limited, so no analysis step ran; {RETRY_LATER_TEXT} "
+                            + executive_summary
+                        )
+
+            # Step 7 & 10: Calculate risk level and approval from grounded findings when PR files
+            # are known, so hallucinated files cannot force REJECT on a clean PR.
+            if files:
+                grounded_security = [
+                    i for i in all_security_issues
+                    if self._normalize_path(i.file, known_files) in known_files
+                ]
+                grounded_performance = [
+                    i for i in all_performance_issues
+                    if self._normalize_path(i.file, known_files) in known_files
+                ]
+                grounded_best_practice = [
+                    i for i in all_best_practice_issues
+                    if self._normalize_path(i.file, known_files) in known_files
+                ]
+            else:
+                grounded_security = all_security_issues
+                grounded_performance = all_performance_issues
+                grounded_best_practice = all_best_practice_issues
+
+            risk_level = self._calculate_risk_level(
+                grounded_security, grounded_performance, grounded_best_practice
+            )
+            if risk_level == RiskLevel.MINIMAL and (
+                all_security_issues
+                or all_performance_issues
+                or any(
+                    b.severity in (Severity.CRITICAL, Severity.HIGH)
+                    for b in all_best_practice_issues
+                )
+            ):
+                risk_level = RiskLevel.LOW
+
             approval_recommendation = self._determine_approval(
                 risk_level,
-                all_security_issues,
-                all_performance_issues
+                grounded_security,
+                grounded_performance,
             )
 
             # Step 11: Fail closed. FAILED when no LLM findings step produced a
             # result, INCOMPLETE for anything partial; neither may approve.
-            if not (security_ran or performance_ran or best_practices_ran):
+            if all_patchless:
+                status = AnalysisStatus.INCOMPLETE
+            elif not steps_ran:
                 status = AnalysisStatus.FAILED
             elif incomplete_reasons:
                 status = AnalysisStatus.INCOMPLETE
             else:
                 status = AnalysisStatus.COMPLETE
             approval_recommendation = self._fail_closed(status, approval_recommendation)
-            if status != AnalysisStatus.COMPLETE:
-                # Don't call an unfinished review "good"; lead with why it is unfinished
-                recommendations = [
-                    f"⏸️ INCOMPLETE: review did not finish ({len(incomplete_reasons)} "
-                    f"problem(s)); a human must review this PR"
-                ] + [r for r in recommendations if not r.startswith("✅")]
-                recommendations = recommendations[:5]
 
-            
+            # Step 9: Generate recommendations with final status so banners are clean
+            recommendations = self._generate_recommendations(
+                all_security_issues,
+                all_performance_issues,
+                all_best_practice_issues,
+                status=status,
+                incomplete_count=len(incomplete_reasons),
+            )
+
             # Step 12: Build final result
-            analysis_duration = time.time() - start_time
-            
-            # Extract repository from PR URL (format: https://github.com/owner/repo/pull/number)
-            repo_parts = pr_data.html_url.split('/')
-            repository = f"{repo_parts[3]}/{repo_parts[4]}" if len(repo_parts) > 4 else "unknown/unknown"
-            
+            analysis_duration = time.monotonic() - start_time
+            repository = self._extract_repository(pr_data.html_url, pr_url)
+            raw_models_by_role = self.llm_service.models_by_role()
+            models_by_role = raw_models_by_role if isinstance(raw_models_by_role, dict) else {}
+            configured_model = settings.LLM_MODEL or models_by_role.get("security", "")
+            configured_provider = (
+                settings.LLM_PROVIDER
+                or (configured_model.partition(":")[0].strip().lower() if ":" in configured_model else "")
+            )
+
             result = CodeAnalysisResult(
                 pr_number=pr_data.number,
                 pr_title=pr_data.title,
@@ -356,14 +459,21 @@ class CodeAnalyzerService:
                 key_concerns=recommendations,  # Map recommendations to key_concerns
                 analyzed_at=datetime.now(UTC),
                 analysis_duration_seconds=analysis_duration,
-                llm_provider=settings.LLM_PROVIDER,
-                llm_model=settings.LLM_MODEL,
-                llm_models_by_role=self.llm_service.models_by_role(),
+                llm_provider=configured_provider or None,
+                llm_model=configured_model or None,
+                llm_models_by_role=models_by_role,
+                llm_answering_models=list(telemetry.models),
+                llm_input_tokens=telemetry.input_tokens,
+                llm_output_tokens=telemetry.output_tokens,
+                llm_total_cost_usd=telemetry.total_cost_usd,
             )
-            
-            logger.info(f"Analysis completed in {analysis_duration:.2f}s - Status: {status.value}, Risk: {risk_level.value}, Recommendation: {approval_recommendation.value}")
+
+            logger.info(
+                f"Analysis completed in {analysis_duration:.2f}s - Status: {status.value}, "
+                f"Risk: {risk_level.value}, Recommendation: {approval_recommendation.value}"
+            )
             return result
-            
+
         except GitHubMCPError as e:
             logger.error(f"GitHub MCP error during analysis: {type(e).__name__}")
             raise
@@ -401,6 +511,94 @@ class CodeAnalyzerService:
             return ApprovalRecommendation.INCOMPLETE
         return recommendation
 
+    def _parse_and_check_rules(
+        self, diff_content: str
+    ) -> tuple[list[FileDiff], list[dict[str, Any]], list[SecurityIssue], list[PerformanceIssue]]:
+        parsed_diffs = DiffParser.parse(diff_content)
+        file_changes = self._prepare_file_changes(parsed_diffs)
+        rule_security_issues = SecurityChecker.check(file_changes)
+        rule_performance_issues = PerformanceChecker.check(file_changes)
+        return parsed_diffs, file_changes, rule_security_issues, rule_performance_issues
+
+    @staticmethod
+    def _strip_dot_slash(path: str) -> str:
+        while path.startswith("./"):
+            path = path[2:]
+        return path
+
+    @classmethod
+    def _normalize_path(cls, path: str, known_files: set[str] | None = None) -> str:
+        cleaned = path.replace("\\", "/").strip()
+        while "//" in cleaned:
+            cleaned = cleaned.replace("//", "/")
+        cleaned = cls._strip_dot_slash(cleaned)
+        if known_files and cleaned not in known_files:
+            no_leading_slash = cls._strip_dot_slash(cleaned.lstrip("/"))
+            candidates = [no_leading_slash]
+            for base in (cleaned, no_leading_slash):
+                for prefix in ("a/", "b/"):
+                    if base.startswith(prefix):
+                        candidates.append(cls._strip_dot_slash(base[len(prefix) :]))
+            for candidate in candidates:
+                if candidate in known_files:
+                    return candidate
+        return cleaned
+
+    @staticmethod
+    def _format_patchless_reason(patchless_files: list[PullRequestFile]) -> str:
+        safe_names = [
+            "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in f.filename).strip()[:120]
+            or "unknown"
+            for f in patchless_files[:_MAX_PATCHLESS_LISTED]
+        ]
+        listed = ", ".join(safe_names)
+        if len(patchless_files) > _MAX_PATCHLESS_LISTED:
+            listed += f", and {len(patchless_files) - _MAX_PATCHLESS_LISTED} more"
+        return (
+            f"{len(patchless_files)} file(s) had no diff patch from GitHub "
+            f"(binary, empty, or too large to diff) and were not reviewed: {listed}."
+        )
+
+    def _prepare_llm_findings(
+        self,
+        step_name: str,
+        findings: list[IssueT],
+        known_files: set[str],
+        incomplete_reasons: list[str],
+    ) -> list[IssueT]:
+        prepared: list[IssueT] = []
+        for item in findings:
+            file_path = getattr(item, "file", None)
+            if known_files and isinstance(file_path, str):
+                norm_file = self._normalize_path(file_path, known_files)
+                if norm_file != file_path and hasattr(item, "model_copy"):
+                    prepared.append(item.model_copy(update={"file": norm_file}))
+                    continue
+            prepared.append(item)
+        if len(prepared) > MAX_LLM_FINDINGS_PER_ROLE:
+            incomplete_reasons.append(
+                f"{step_name} reported {len(prepared)} findings; "
+                f"kept the top {MAX_LLM_FINDINGS_PER_ROLE} by severity."
+            )
+            # Prioritize grounded findings on real PR files over ungrounded ones
+            prepared = sorted(
+                prepared,
+                key=lambda item: (
+                    getattr(item, "file", None) in known_files if known_files else True,
+                    SEVERITY_RANK.get(getattr(item, "severity", Severity.INFO), 0),
+                ),
+                reverse=True,
+            )[:MAX_LLM_FINDINGS_PER_ROLE]
+        return prepared
+
+    @staticmethod
+    def _extract_repository(html_url: str, fallback_url: str) -> str:
+        for candidate in (html_url, fallback_url):
+            parts = [p for p in urlparse(candidate).path.split("/") if p]
+            if len(parts) >= 2:
+                return f"{parts[0]}/{parts[1]}"
+        return "unknown/unknown"
+
     async def _fetch_pr_data(self, pr_url: str) -> tuple[PullRequest, str, list[PullRequestFile]]:
         """
         Fetch PR data from GitHub via API
@@ -413,7 +611,8 @@ class CodeAnalyzerService:
         """
         try:
             logger.info("Entering GitHubMCPService context manager...")
-            async with GitHubMCPService() as github_service:
+            factory = self._github_service_factory or GitHubMCPService
+            async with factory() as github_service:
                 logger.info("GitHubMCPService initialized, parsing PR URL...")
                 # Parse PR URL to extract owner, repo, and PR number
                 owner, repo, pr_number = github_service.parse_pr_url(pr_url)
@@ -454,124 +653,135 @@ class CodeAnalyzerService:
         
         return file_changes
     
+    def _is_duplicate_issue(
+        self,
+        existing: SecurityIssue | PerformanceIssue,
+        candidate: SecurityIssue | PerformanceIssue,
+        known_files: set[str] | None = None,
+    ) -> bool:
+        existing_file = self._normalize_path(existing.file, known_files)
+        candidate_file = self._normalize_path(candidate.file, known_files)
+        if existing_file != candidate_file:
+            if known_files is not None:
+                return False
+            if (
+                self._normalize_path(candidate.file, {existing_file}) != existing_file
+                and self._normalize_path(existing.file, {candidate_file}) != candidate_file
+            ):
+                return False
+        if existing.line_number is None and candidate.line_number is None:
+            return self._normalize_title(existing.title) == self._normalize_title(candidate.title)
+        if existing.line_number != candidate.line_number:
+            return False
+        if self._titles_similar(existing.title, candidate.title):
+            return True
+        existing_cwe = getattr(existing, "cwe_id", None)
+        candidate_cwe = getattr(candidate, "cwe_id", None)
+        return bool(existing_cwe and existing_cwe == candidate_cwe)
+
     def _merge_security_issues(
         self,
         rule_issues: list[SecurityIssue],
-        llm_issues: list[SecurityIssue]
+        llm_issues: list[SecurityIssue],
+        known_files: set[str] | None = None,
     ) -> list[SecurityIssue]:
-        """
-        Merge and deduplicate security issues from rule-based and LLM analysis
-        
-        Args:
-            rule_issues: Issues from rule-based checks
-            llm_issues: Issues from LLM analysis
-            
-        Returns:
-            Deduplicated list of security issues
-        """
-        merged = list(rule_issues)  # Start with all rule-based issues
-        
-        # Add LLM issues if not duplicates
+        """Merge and deduplicate security issues without mutating inputs."""
+        merged = list(rule_issues)
+
         for llm_issue in llm_issues:
-            is_duplicate = False
-            
-            for existing in merged:
-                # Check if same file, line, and similar title
-                if (existing.file == llm_issue.file and
-                    existing.line_number == llm_issue.line_number and
-                    self._titles_similar(existing.title, llm_issue.title)):
-                    is_duplicate = True
-                    # If LLM found higher severity, update
-                    if self._severity_higher(llm_issue.severity, existing.severity):
-                        existing.severity = llm_issue.severity
-                        existing.recommendation = llm_issue.recommendation
+            matched_idx: int | None = None
+            for idx, existing in enumerate(merged):
+                if self._is_duplicate_issue(existing, llm_issue, known_files=known_files):
+                    matched_idx = idx
                     break
-            
-            if not is_duplicate:
+
+            if matched_idx is None:
                 merged.append(llm_issue)
-        
-        # Sort by severity (CRITICAL first)
-        severity_order = {
-            Severity.CRITICAL: 0,
-            Severity.HIGH: 1,
-            Severity.MEDIUM: 2,
-            Severity.LOW: 3,
-            Severity.INFO: 4
-        }
-        merged.sort(key=lambda x: severity_order.get(x.severity, 999))
-        
+                continue
+
+            existing = merged[matched_idx]
+            updates: dict[str, Any] = {}
+            if self._severity_higher(llm_issue.severity, existing.severity):
+                updates["severity"] = llm_issue.severity
+                updates["recommendation"] = llm_issue.recommendation
+                updates["description"] = llm_issue.description
+            cwe_id = existing.cwe_id or llm_issue.cwe_id
+            if cwe_id != existing.cwe_id:
+                updates["cwe_id"] = cwe_id
+            refs = list(dict.fromkeys([*existing.references, *llm_issue.references]))
+            if refs != existing.references:
+                updates["references"] = refs
+            if updates:
+                merged[matched_idx] = existing.model_copy(update=updates)
+
+        merged.sort(key=lambda x: SEVERITY_RANK.get(x.severity, -1), reverse=True)
         return merged
-    
+
     def _merge_performance_issues(
         self,
         rule_issues: list[PerformanceIssue],
-        llm_issues: list[PerformanceIssue]
+        llm_issues: list[PerformanceIssue],
+        known_files: set[str] | None = None,
     ) -> list[PerformanceIssue]:
-        """
-        Merge and deduplicate performance issues
-        
-        Args:
-            rule_issues: Issues from rule-based checks
-            llm_issues: Issues from LLM analysis
-            
-        Returns:
-            Deduplicated list of performance issues
-        """
+        """Merge and deduplicate performance issues without mutating inputs."""
         merged = list(rule_issues)
-        
+
         for llm_issue in llm_issues:
-            is_duplicate = False
-            
-            for existing in merged:
-                if (existing.file == llm_issue.file and
-                    existing.line_number == llm_issue.line_number and
-                    self._titles_similar(existing.title, llm_issue.title)):
-                    is_duplicate = True
+            matched_idx: int | None = None
+            for idx, existing in enumerate(merged):
+                if self._is_duplicate_issue(existing, llm_issue, known_files=known_files):
+                    matched_idx = idx
                     break
-            
-            if not is_duplicate:
+
+            if matched_idx is None:
                 merged.append(llm_issue)
-        
+                continue
+
+            existing = merged[matched_idx]
+            updates: dict[str, Any] = {}
+            if self._severity_higher(llm_issue.severity, existing.severity):
+                updates["severity"] = llm_issue.severity
+                updates["recommendation"] = llm_issue.recommendation
+                updates["description"] = llm_issue.description
+                if llm_issue.impact:
+                    updates["impact"] = llm_issue.impact
+            estimated = existing.estimated_impact or llm_issue.estimated_impact
+            if estimated != existing.estimated_impact:
+                updates["estimated_impact"] = estimated
+            if updates:
+                merged[matched_idx] = existing.model_copy(update=updates)
+
         # Sort by severity (CRITICAL first). `impact` is free text, so it is not used for ordering.
-        severity_order = {
-            Severity.CRITICAL: 0,
-            Severity.HIGH: 1,
-            Severity.MEDIUM: 2,
-            Severity.LOW: 3,
-            Severity.INFO: 4
-        }
-        merged.sort(key=lambda x: severity_order.get(x.severity, 999))
-        
+        merged.sort(key=lambda x: SEVERITY_RANK.get(x.severity, -1), reverse=True)
         return merged
-    
+
     def _merge_best_practice_issues(
         self,
-        llm_issues: list[BestPracticeIssue]
+        llm_issues: list[BestPracticeIssue],
+        known_files: set[str] | None = None,
     ) -> list[BestPracticeIssue]:
-        """
-        Deduplicate best-practice issues (LLM only, one run per diff chunk, P2-07)
-
-        Only the same file, line and normalized title count as a duplicate. Most of
-        these findings have no line number, so fuzzy title matching would merge
-        different advice about one file.
-
-        Args:
-            llm_issues: Issues from LLM analysis
-
-        Returns:
-            Deduplicated list in first-seen order, each entry the highest-severity
-            finding of its duplicates
-        """
+        """Deduplicate best-practice issues on normalized path, line and title, sorted by severity."""
         merged: dict[tuple[str, int | None, str], BestPracticeIssue] = {}
+        effective_known = known_files if known_files is not None else {
+            self._normalize_path(issue.file)
+            for issue in llm_issues
+            if not self._normalize_path(issue.file).startswith(("a/", "b/"))
+        }
 
         for issue in llm_issues:
-            key = (issue.file, issue.line_number, self._normalize_title(issue.title))
+            key = (
+                self._normalize_path(issue.file, effective_known),
+                issue.line_number,
+                self._normalize_title(issue.title),
+            )
             existing = merged.get(key)
             # Replace the whole finding, so its fields all come from one report
             if existing is None or self._severity_higher(issue.severity, existing.severity):
                 merged[key] = issue
 
-        return list(merged.values())
+        result = list(merged.values())
+        result.sort(key=lambda x: SEVERITY_RANK.get(x.severity, -1), reverse=True)
+        return result
 
     @staticmethod
     def _normalize_title(title: str) -> str:
@@ -579,156 +789,139 @@ class CodeAnalyzerService:
         # Only sentence punctuation: "C++" and "C#" must stay different titles
         return " ".join(title.casefold().split()).rstrip(" .,;:!?\u2026")
 
+    @staticmethod
+    def _title_tokens(title: str) -> set[str]:
+        tokens = (tok.strip(_TITLE_STRIP_PUNCT) for tok in title.casefold().split())
+        return {tok for tok in tokens if tok}
+
     def _titles_similar(self, title1: str, title2: str) -> bool:
-        """
-        Check if two issue titles are similar (fuzzy matching)
-        
-        Args:
-            title1: First title
-            title2: Second title
-            
-        Returns:
-            True if titles are similar
-        """
-        # Simple word overlap check
-        words1 = set(title1.lower().split())
-        words2 = set(title2.lower().split())
-        
+        """Check if two issue titles are similar using Jaccard word overlap."""
+        words1 = self._title_tokens(title1)
+        words2 = self._title_tokens(title2)
         if not words1 or not words2:
             return False
-        
         overlap = len(words1 & words2)
-        min_length = min(len(words1), len(words2))
-        
-        return overlap / min_length > 0.5  # 50% word overlap
-    
+        union = len(words1 | words2)
+        return (overlap / union) > 0.5
+
     def _severity_higher(self, sev1: Severity, sev2: Severity) -> bool:
         """Check if sev1 is higher severity than sev2"""
-        severity_rank = {
-            Severity.CRITICAL: 4,
-            Severity.HIGH: 3,
-            Severity.MEDIUM: 2,
-            Severity.LOW: 1,
-            Severity.INFO: 0
-        }
-        return severity_rank.get(sev1, 0) > severity_rank.get(sev2, 0)
-    
+        return SEVERITY_RANK.get(sev1, 0) > SEVERITY_RANK.get(sev2, 0)
+
     def _calculate_risk_level(
         self,
         security_issues: list[SecurityIssue],
-        performance_issues: list[PerformanceIssue]
+        performance_issues: list[PerformanceIssue],
+        best_practice_issues: Sequence[BestPracticeIssue] = (),
     ) -> RiskLevel:
-        """
-        Calculate overall risk level based on findings
-        
-        Args:
-            security_issues: All security issues
-            performance_issues: All performance issues
-            
-        Returns:
-            Overall risk level
-        """
-        critical_security = len([s for s in security_issues if s.severity == Severity.CRITICAL])
-        high_security = len([s for s in security_issues if s.severity == Severity.HIGH])
-        high_performance = len([p for p in performance_issues if p.severity in (Severity.CRITICAL, Severity.HIGH)])
-        
-        # Risk calculation logic
+        """Calculate overall risk level based on findings."""
+        critical_security = sum(1 for s in security_issues if s.severity == Severity.CRITICAL)
+        high_security = sum(1 for s in security_issues if s.severity == Severity.HIGH)
+        critical_performance = sum(1 for p in performance_issues if p.severity == Severity.CRITICAL)
+        high_performance = sum(
+            1 for p in performance_issues if p.severity in (Severity.CRITICAL, Severity.HIGH)
+        )
+        high_best_practice = sum(
+            1 for b in best_practice_issues if b.severity in (Severity.CRITICAL, Severity.HIGH)
+        )
+
         if critical_security > 0:
             return RiskLevel.CRITICAL
-        
-        if high_security >= 3 or (high_security >= 1 and high_performance >= 2):
+
+        if (
+            critical_performance > 0
+            or high_security >= 2
+            or (high_security >= 1 and high_performance >= 2)
+            or high_performance >= 3
+        ):
             return RiskLevel.HIGH
-        
+
         if high_security >= 1 or high_performance >= 1:
             return RiskLevel.MEDIUM
-        
-        if security_issues or performance_issues:
+
+        if security_issues or performance_issues or high_best_practice > 0:
             return RiskLevel.LOW
-        
+
         return RiskLevel.MINIMAL
-    
+
     def _generate_recommendations(
         self,
         security_issues: list[SecurityIssue],
         performance_issues: list[PerformanceIssue],
-        best_practice_issues: list[BestPracticeIssue]
+        best_practice_issues: list[BestPracticeIssue],
+        *,
+        status: AnalysisStatus = AnalysisStatus.COMPLETE,
+        incomplete_count: int = 0,
     ) -> list[str]:
-        """
-        Generate prioritized list of recommendations
-        
-        Args:
-            security_issues: All security issues
-            performance_issues: All performance issues
-            best_practice_issues: All best practice issues
-            
-        Returns:
-            List of recommendation strings
-        """
-        recommendations = []
-        
-        # Critical security first
+        """Generate prioritized list of recommendations."""
+        recommendations: list[str] = []
+
+        if status == AnalysisStatus.FAILED:
+            recommendations.append(
+                f"❌ FAILED: no LLM analysis step succeeded ({incomplete_count} "
+                f"problem(s)); a human must review this PR"
+            )
+        elif status == AnalysisStatus.INCOMPLETE:
+            recommendations.append(
+                f"⏸️ INCOMPLETE: review did not finish ({incomplete_count} "
+                f"problem(s)); a human must review this PR"
+            )
+
         critical_security = [s for s in security_issues if s.severity == Severity.CRITICAL]
         if critical_security:
-            recommendations.append(f"🚨 CRITICAL: Address {len(critical_security)} critical security issue(s) immediately")
-        
-        # High severity security
+            recommendations.append(
+                f"🚨 CRITICAL: Address {len(critical_security)} critical security issue(s) immediately"
+            )
+
         high_security = [s for s in security_issues if s.severity == Severity.HIGH]
         if high_security:
-            recommendations.append(f"⚠️ HIGH: Fix {len(high_security)} high-severity security issue(s) before merging")
-        
-        # High severity performance
-        high_performance = [p for p in performance_issues if p.severity in (Severity.CRITICAL, Severity.HIGH)]
+            recommendations.append(
+                f"⚠️ HIGH: Fix {len(high_security)} high-severity security issue(s) before merging"
+            )
+
+        high_performance = [
+            p for p in performance_issues if p.severity in (Severity.CRITICAL, Severity.HIGH)
+        ]
         if high_performance:
-            recommendations.append(f"⚡ PERFORMANCE: Optimize {len(high_performance)} high-severity performance issue(s)")
-        
-        # Best practices
+            recommendations.append(
+                f"⚡ PERFORMANCE: Optimize {len(high_performance)} high-severity performance issue(s)"
+            )
+
         if best_practice_issues:
-            top_categories = {}
-            for issue in best_practice_issues:
-                top_categories[issue.category] = top_categories.get(issue.category, 0) + 1
-            
-            if top_categories:
-                top_category = max(top_categories.items(), key=lambda x: x[1])
-                recommendations.append(f"📐 BEST PRACTICES: Focus on {top_category[0]} ({top_category[1]} issue(s))")
-        
-        # Positive reinforcement if minimal issues
+            top_categories = Counter(issue.category for issue in best_practice_issues)
+            top_category = max(top_categories.items(), key=lambda x: x[1])
+            recommendations.append(
+                f"📐 BEST PRACTICES: Focus on {top_category[0]} ({top_category[1]} issue(s))"
+            )
+
         total_issues = len(security_issues) + len(performance_issues) + len(best_practice_issues)
-        if total_issues <= 2:
+        if status == AnalysisStatus.COMPLETE and total_issues <= 2:
             recommendations.append("✅ Overall code quality is good with minimal issues")
-        
-        return recommendations[:5]  # Top 5 recommendations
-    
+
+        return recommendations[:5]
+
     def _determine_approval(
         self,
         risk_level: RiskLevel,
         security_issues: list[SecurityIssue],
-        performance_issues: list[PerformanceIssue]
+        performance_issues: list[PerformanceIssue],
     ) -> ApprovalRecommendation:
-        """
-        Determine approval recommendation based on risk and issues
-        
-        Args:
-            risk_level: Overall risk level
-            security_issues: All security issues
-            performance_issues: All performance issues
-            
-        Returns:
-            Approval recommendation
-        """
-        critical_security = len([s for s in security_issues if s.severity == Severity.CRITICAL])
-        high_security = len([s for s in security_issues if s.severity == Severity.HIGH])
-        
-        # Critical security = REJECT
+        """Determine approval recommendation based on risk and issues."""
+        critical_security = sum(1 for s in security_issues if s.severity == Severity.CRITICAL)
+        high_security = sum(1 for s in security_issues if s.severity == Severity.HIGH)
+        critical_performance = sum(1 for p in performance_issues if p.severity == Severity.CRITICAL)
+
         if critical_security > 0:
             return ApprovalRecommendation.REJECT
-        
-        # HIGH risk or 2+ high security = REQUEST_CHANGES
-        if risk_level == RiskLevel.HIGH or high_security >= 2:
+
+        if (
+            risk_level in (RiskLevel.CRITICAL, RiskLevel.HIGH)
+            or critical_performance > 0
+            or high_security >= 2
+        ):
             return ApprovalRecommendation.REQUEST_CHANGES
-        
-        # MEDIUM risk or 1 high security = APPROVE_WITH_SUGGESTIONS
+
         if risk_level == RiskLevel.MEDIUM or high_security >= 1:
             return ApprovalRecommendation.APPROVE_WITH_SUGGESTIONS
-        
-        # Everything else = APPROVE
+
         return ApprovalRecommendation.APPROVE

@@ -725,7 +725,36 @@ def _mode_reply(provider: str, mode: str, data: dict) -> dict:
     return text_body(provider, json.dumps(data))
 
 
-def _analyzer_with_script(script: Scripted, mode: str):
+def _role_of_request(body: str) -> str:
+    if "Analyze the following code changes for security vulnerabilities." in body:
+        return "security"
+    if "Analyze the following code changes for performance issues." in body:
+        return "performance"
+    if "Analyze the following code changes for coding best practice violations." in body:
+        return "best_practices"
+    return "summary"
+
+
+class RoleScripted:
+    """Role-aware mock HTTP transport for concurrent analyzer steps."""
+
+    def __init__(self, responses_by_role: dict[str, list[tuple[int, dict]]]):
+        self.responses_by_role = {k: list(v) for k, v in responses_by_role.items()}
+        self.requests: list[httpx2.Request] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        role = _role_of_request(request.content.decode())
+        queue = self.responses_by_role.get(role, [])
+        assert queue, f"unexpected extra {role} request to {request.url}"
+        status, body = queue.pop(0)
+        return httpx2.Response(status, json=body, headers={"retry-after": "0"})
+
+    def client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(self), timeout=30)
+
+
+def _analyzer_with_script(script: Scripted | RoleScripted, mode: str):
     llm_client = client_for("openai", script, LLM_STRUCTURED_OUTPUT_MODE=mode)
     service = LLMService(client=llm_client)
     analyzer, github, _ = make_analyzer(diff=SAFE_DIFF)
@@ -757,13 +786,12 @@ class TestRealClientFailClosedRegression:
         """Bad report shapes on security step must never produce an approval."""
         bad = _mode_reply("openai", mode, payload)
         empty = _mode_reply("openai", mode, {"findings": []})
-        script = Scripted(
-            (200, bad),
-            (200, bad),
-            (200, empty),
-            (200, empty),
-            (200, text_body("openai", "Summary")),
-        )
+        script = RoleScripted({
+            "security": [(200, bad), (200, bad)],
+            "performance": [(200, empty)],
+            "best_practices": [(200, empty)],
+            "summary": [(200, text_body("openai", "Summary"))],
+        })
         analyzer, github, _ = _analyzer_with_script(script, mode)
         result = await run(analyzer, github)
 
@@ -776,12 +804,12 @@ class TestRealClientFailClosedRegression:
     async def test_explicit_empty_findings_gives_clean_complete_review(self, mode):
         """Explicit `{"findings": []}` is valid and produces a COMPLETE + APPROVE review."""
         empty = _mode_reply("openai", mode, {"findings": []})
-        script = Scripted(
-            (200, empty),
-            (200, empty),
-            (200, empty),
-            (200, text_body("openai", "Summary")),
-        )
+        script = RoleScripted({
+            "security": [(200, empty)],
+            "performance": [(200, empty)],
+            "best_practices": [(200, empty)],
+            "summary": [(200, text_body("openai", "Summary"))],
+        })
         analyzer, github, _ = _analyzer_with_script(script, mode)
         result = await run(analyzer, github)
 
@@ -800,13 +828,12 @@ class TestRealClientFailClosedRegression:
         """Every raw malformed reply fails closed through the real client and analyzer."""
         bad = text_body("openai", raw_reply)
         empty = _mode_reply("openai", mode, {"findings": []})
-        script = Scripted(
-            (200, bad),
-            (200, bad),
-            (200, empty),
-            (200, empty),
-            (200, text_body("openai", "Summary")),
-        )
+        script = RoleScripted({
+            "security": [(200, bad), (200, bad)],
+            "performance": [(200, empty)],
+            "best_practices": [(200, empty)],
+            "summary": [(200, text_body("openai", "Summary"))],
+        })
         analyzer, github, _ = _analyzer_with_script(script, mode)
         result = await run(analyzer, github)
 
@@ -821,12 +848,12 @@ class TestRealClientFailClosedRegression:
         """A valid reply with nested fields (references) parses cleanly through the full stack."""
         sec_reply = _mode_reply("openai", mode, {"findings": [VALID_FINDING_DICT]})
         empty = _mode_reply("openai", mode, {"findings": []})
-        script = Scripted(
-            (200, sec_reply),
-            (200, empty),
-            (200, empty),
-            (200, text_body("openai", "Summary")),
-        )
+        script = RoleScripted({
+            "security": [(200, sec_reply)],
+            "performance": [(200, empty)],
+            "best_practices": [(200, empty)],
+            "summary": [(200, text_body("openai", "Summary"))],
+        })
         analyzer, github, _ = _analyzer_with_script(script, mode)
         result = await run(analyzer, github)
 

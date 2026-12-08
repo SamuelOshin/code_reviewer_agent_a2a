@@ -256,7 +256,12 @@ async def handle_github_webhook(
                 delivery_cache.forget(x_github_delivery, body_hash)
 
             try:
-                return await handle_pull_request_event(payload, background_tasks, release)
+                return await handle_pull_request_event(
+                    payload,
+                    background_tasks,
+                    release,
+                    analyzer=getattr(request.app.state, "code_analyzer", None),
+                )
             except HTTPException:
                 # Rejected payload: nothing ran, so release without spending the budget
                 # and every resend gets the same 400 (P1-19)
@@ -288,6 +293,7 @@ async def handle_pull_request_event(
     payload: dict[str, Any],
     background_tasks: BackgroundTasks,
     release: Callable[[], None] | None = None,
+    analyzer: CodeAnalyzerService | None = None,
 ) -> JSONResponse:
     """
     Handle pull_request events
@@ -342,6 +348,7 @@ async def handle_pull_request_event(
         pr_url=pr_url,
         pr_number=pr_number,
         release=release,
+        analyzer=analyzer,
     )
     
     return JSONResponse({
@@ -352,7 +359,10 @@ async def handle_pull_request_event(
 
 
 async def analyze_pr_background(
-    pr_url: str, pr_number: int, release: Callable[[], None] | None = None
+    pr_url: str,
+    pr_number: int,
+    release: Callable[[], None] | None = None,
+    analyzer: CodeAnalyzerService | None = None,
 ):
     """
     Background task to analyze a PR
@@ -373,8 +383,8 @@ async def analyze_pr_background(
     try:
         logger.info(f"Starting background analysis for PR #{pr_number}")
 
-        analyzer = CodeAnalyzerService()
-        analysis_result = await analyzer.analyze_pr(pr_url)
+        svc = analyzer if analyzer is not None else CodeAnalyzerService()
+        analysis_result = await svc.analyze_pr(pr_url)
         logger.info(
             f"Background analysis completed for PR #{pr_number}: "
             f"risk={analysis_result.risk_level.value}, "
