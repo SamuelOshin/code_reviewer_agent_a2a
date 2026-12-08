@@ -13,7 +13,13 @@ from app.llm.errors import (
     LLMTimeoutError,
     LLMUnavailableError,
 )
-from app.llm.interface import LLMClient
+from app.llm.interface import (
+    LLMClient,
+    ReadOnlyTool,
+    is_read_only_tool,
+    read_only_tool,
+    validate_read_only_tools,
+)
 from app.llm.types import LLMResult, ModelCapabilities, ModelSpec, Role, Usage
 
 
@@ -36,7 +42,11 @@ __all__ = [
     "LLMUnavailableError",
     "ModelCapabilities",
     "ModelSpec",
+    "ReadOnlyTool",
     "Role",
     "Usage",
     "build_client",
+    "is_read_only_tool",
+    "read_only_tool",
+    "validate_read_only_tools",
 ]

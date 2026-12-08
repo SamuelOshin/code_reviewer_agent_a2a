@@ -18,6 +18,11 @@ from app.models.analysis import (
     SecurityIssue,
     Severity,
 )
+from app.utils.markdown import (
+    format_cwe_reference,
+    sanitize_code_snippet,
+    sanitize_markdown,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +78,10 @@ class SummaryFormatter:
                 f"# ⏸️ Code Review {analysis.status.value.title()} - PR #{analysis.pr_number}"
             )
         sections.append("")
-        sections.append(f"**{analysis.pr_title}** by @{analysis.author}")
+        sections.append(
+            f"**{sanitize_markdown(analysis.pr_title, single_line=True)}** "
+            f"by @{sanitize_markdown(analysis.author, single_line=True)}"
+        )
         sections.append("")
 
         # Risk & Recommendation - THE MOST IMPORTANT PART
@@ -90,7 +98,7 @@ class SummaryFormatter:
                 "A human must review this PR."
             )
             for reason in analysis.incomplete_reasons:
-                sections.append(f"> - {reason}")
+                sections.append(f"> - {sanitize_markdown(reason, single_line=True)}")
             sections.append("")
         
         # Quick Stats
@@ -113,7 +121,7 @@ class SummaryFormatter:
         if analysis.key_concerns:
             sections.append("### 💡 Top Concerns:")
             for i, concern in enumerate(analysis.key_concerns[:3], 1):
-                sections.append(f"{i}. {concern}")
+                sections.append(f"{i}. {sanitize_markdown(concern, single_line=True)}")
             sections.append("")
         
         # Footer - keep it minimal
@@ -127,7 +135,7 @@ class SummaryFormatter:
         lines = []
         
         # Group by severity
-        by_severity = {}
+        by_severity: dict[Severity, list[SecurityIssue]] = {}
         for issue in issues:
             severity = issue.severity
             if severity not in by_severity:
@@ -141,14 +149,15 @@ class SummaryFormatter:
                 lines.append(f"\n### {emoji} {severity.value.upper()} ({len(by_severity[severity])} issues)")
                 
                 for issue in by_severity[severity][:3]:  # Top 3 per severity
-                    lines.append(f"\n**{issue.title}**")
-                    lines.append(f"- File: `{issue.file}:{issue.line_number or '?'}`")
-                    lines.append(f"- {issue.description}")
+                    safe_file = sanitize_markdown(issue.file, single_line=True).replace("`", "'")
+                    lines.append(f"\n**{sanitize_markdown(issue.title, single_line=True)}**")
+                    lines.append(f"- File: `{safe_file}:{issue.line_number or '?'}`")
+                    lines.append(f"- {sanitize_markdown(issue.description)}")
                     if issue.code_snippet:
-                        lines.append(f"```\n{issue.code_snippet[:150]}\n```")
-                    lines.append(f"- 💡 {issue.recommendation}")
+                        lines.append(f"```\n{sanitize_code_snippet(issue.code_snippet)}\n```")
+                    lines.append(f"- 💡 {sanitize_markdown(issue.recommendation)}")
                     if issue.cwe_id:
-                        lines.append(f"- � [{issue.cwe_id}](https://cwe.mitre.org/data/definitions/{issue.cwe_id.replace('CWE-', '')}.html)")
+                        lines.append(f"- 🔗 {format_cwe_reference(issue.cwe_id)}")
                 
                 if len(by_severity[severity]) > 3:
                     lines.append(f"\n*...and {len(by_severity[severity]) - 3} more {severity.value} issues*")
@@ -161,7 +170,7 @@ class SummaryFormatter:
         lines = []
         
         # Group by impact
-        by_impact = {"HIGH": [], "MEDIUM": [], "LOW": []}
+        by_impact: dict[str, list[PerformanceIssue]] = {"HIGH": [], "MEDIUM": [], "LOW": []}
         for issue in issues:
             impact = issue.impact.upper()
             if impact in by_impact:
@@ -174,14 +183,17 @@ class SummaryFormatter:
                 lines.append(f"\n### {emoji} {impact} IMPACT ({len(by_impact[impact])} issues)")
                 
                 for issue in by_impact[impact][:3]:  # Top 3 per impact
-                    lines.append(f"\n**{issue.title}**")
-                    lines.append(f"- File: `{issue.file}:{issue.line_number or '?'}`")
-                    lines.append(f"- {issue.description}")
+                    safe_file = sanitize_markdown(issue.file, single_line=True).replace("`", "'")
+                    lines.append(f"\n**{sanitize_markdown(issue.title, single_line=True)}**")
+                    lines.append(f"- File: `{safe_file}:{issue.line_number or '?'}`")
+                    lines.append(f"- {sanitize_markdown(issue.description)}")
                     if issue.estimated_impact:
-                        lines.append(f"- 📈 Impact: {issue.estimated_impact}")
+                        lines.append(
+                            f"- 📈 Impact: {sanitize_markdown(issue.estimated_impact, single_line=True)}"
+                        )
                     if issue.code_snippet:
-                        lines.append(f"```\n{issue.code_snippet[:150]}\n```")
-                    lines.append(f"- 💡 {issue.recommendation}")
+                        lines.append(f"```\n{sanitize_code_snippet(issue.code_snippet)}\n```")
+                    lines.append(f"- 💡 {sanitize_markdown(issue.recommendation)}")
                 
                 if len(by_impact[impact]) > 3:
                     lines.append(f"\n*...and {len(by_impact[impact]) - 3} more {impact.lower()} impact issues*")
@@ -194,7 +206,7 @@ class SummaryFormatter:
         lines = []
         
         # Group by category
-        by_category = {}
+        by_category: dict[str, list[BestPracticeIssue]] = {}
         for issue in issues:
             category = issue.category or "general"
             if category not in by_category:
@@ -203,19 +215,23 @@ class SummaryFormatter:
         
         # Format by category
         for category, cat_issues in by_category.items():
-            lines.append(f"\n### 📐 {category.replace('_', ' ').title()} ({len(cat_issues)} issues)")
+            safe_category = sanitize_markdown(category, single_line=True)
+            lines.append(
+                f"\n### 📐 {safe_category.replace('_', ' ').title()} ({len(cat_issues)} issues)"
+            )
             
             for issue in cat_issues[:3]:  # Top 3 per category
                 emoji = cls.SEVERITY_EMOJI.get(issue.severity, "•")
-                lines.append(f"\n{emoji} **{issue.title}**")
-                lines.append(f"- File: `{issue.file}:{issue.line_number or '?'}`")
-                lines.append(f"- {issue.description}")
+                safe_file = sanitize_markdown(issue.file, single_line=True).replace("`", "'")
+                lines.append(f"\n{emoji} **{sanitize_markdown(issue.title, single_line=True)}**")
+                lines.append(f"- File: `{safe_file}:{issue.line_number or '?'}`")
+                lines.append(f"- {sanitize_markdown(issue.description)}")
                 if issue.code_snippet:
-                    lines.append(f"```\n{issue.code_snippet[:150]}\n```")
-                lines.append(f"- 💡 {issue.recommendation}")
+                    lines.append(f"```\n{sanitize_code_snippet(issue.code_snippet)}\n```")
+                lines.append(f"- 💡 {sanitize_markdown(issue.recommendation)}")
             
             if len(cat_issues) > 3:
-                lines.append(f"\n*...and {len(cat_issues) - 3} more {category} issues*")
+                lines.append(f"\n*...and {len(cat_issues) - 3} more {safe_category} issues*")
         
         return "\n".join(lines)
     
