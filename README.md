@@ -13,8 +13,8 @@ configuration, not code.
 
 > **Status:** this project is being rebuilt as an AI engineering portfolio piece. The
 > [project tracker](docs/PROJECT_TRACKER.md) holds the plan and what is verified.
-> Real reviews through `/rpc` last ran on 2026-11-15, before the structured-output and
-> large-diff changes; the test suite mocks LLM and GitHub calls.
+> Live GitHub Action inline reviews (`P2-03`, with structured output and diff chunking)
+> ran on PR #28 on 2026-12-08; the automated test suite mocks LLM and GitHub calls.
 
 ## What it does
 
@@ -377,11 +377,11 @@ Not built yet; see the [tracker](docs/PROJECT_TRACKER.md):
 - Prompt-injection defences (`P2-06`).
 - Published LLM precision and recall and evals in CI (`P3-02`), an MCP server, tracing
   and cost metrics, persisted runs and model routing (Phase 3).
-- Not tested yet: live GitHub PR inline review posting (`P2-03`), the GitHub webhook
-  path against real GitHub, and the push-notification path against a real receiver.
-  Real reviews via `/rpc` ran on two providers (Google, and OpenRouter through the
-  `openai-compatible` adapter) on 2026-11-15. They have not been repeated since the
-  structured-output (`P2-01`) and chunking (`P2-07`) changes.
+- Not tested yet: the `/webhooks/github` path against real GitHub, and the
+  push-notification path against a real receiver. Real reviews ran via `/rpc` on two
+  providers (Google, and OpenRouter through `openai-compatible`) on 2026-11-15, and via
+  the GitHub Action (`action.yml` / `.github/workflows/pr-review.yml`) posting inline PR
+  review comments on PR #28 (`openai-compatible:anthropic/claude-haiku-5-5`) on 2026-12-08.
 
 ## License
 
