@@ -209,6 +209,7 @@ class CodeAnalysisResult(BaseModel):
     pr_title: str
     author: str
     repository: str
+    head_sha: str | None = None
     
     # Executive Summary
     executive_summary: str

@@ -1,0 +1,100 @@
+name: PRRover Code Review
+description: Review a GitHub Pull Request and post line-anchored inline comments.
+
+inputs:
+  github-token:
+    description: GitHub token with pull-requests:write permission
+    required: false
+    default: ${{ github.token }}
+  llm-model:
+    description: Default model (<provider>:<model-id>)
+    required: true
+  llm-model-security:
+    description: Optional security role model override
+    required: false
+    default: ""
+  llm-model-performance:
+    description: Optional performance role model override
+    required: false
+    default: ""
+  llm-model-best-practices:
+    description: Optional best-practices role model override
+    required: false
+    default: ""
+  llm-model-summary:
+    description: Optional summary role model override
+    required: false
+    default: ""
+  llm-fallback-models:
+    description: Optional comma-separated fallback models
+    required: false
+    default: ""
+  pr-url:
+    description: Optional explicit PR URL
+    required: false
+    default: ""
+  pr-number:
+    description: Optional PR number (uses GITHUB_REPOSITORY)
+    required: false
+    default: ""
+  review-event:
+    description: Review event mode (comment or verdict)
+    required: false
+    default: comment
+  max-inline-comments:
+    description: Maximum inline review threads to post (0-100)
+    required: false
+    default: "30"
+  fail-on:
+    description: Exit non-zero threshold (none, request_changes, reject, incomplete)
+    required: false
+    default: none
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      with:
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: uv sync --frozen --no-dev
+
+    - name: Run PRRover review
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        SKIP_GITHUB_CONNECTION_TEST: "true"
+        LLM_MODEL: ${{ inputs.llm-model }}
+        LLM_MODEL_SECURITY: ${{ inputs.llm-model-security }}
+        LLM_MODEL_PERFORMANCE: ${{ inputs.llm-model-performance }}
+        LLM_MODEL_BEST_PRACTICES: ${{ inputs.llm-model-best-practices }}
+        LLM_MODEL_SUMMARY: ${{ inputs.llm-model-summary }}
+        LLM_FALLBACK_MODELS: ${{ inputs.llm-fallback-models }}
+        INPUT_PR_URL: ${{ inputs.pr-url }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_REVIEW_EVENT: ${{ inputs.review-event }}
+        INPUT_MAX_INLINE_COMMENTS: ${{ inputs.max-inline-comments }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        args=()
+        if [ -n "${INPUT_REVIEW_EVENT}" ]; then
+          args+=(--event-mode "${INPUT_REVIEW_EVENT}")
+        fi
+        if [ -n "${INPUT_MAX_INLINE_COMMENTS}" ]; then
+          args+=(--max-inline-comments "${INPUT_MAX_INLINE_COMMENTS}")
+        fi
+        if [ -n "${INPUT_FAIL_ON}" ]; then
+          args+=(--fail-on "${INPUT_FAIL_ON}")
+        fi
+        if [ -n "${INPUT_PR_URL}" ]; then
+          args+=(--pr-url "${INPUT_PR_URL}")
+        elif [ -n "${INPUT_PR_NUMBER}" ]; then
+          args+=(--pr-number "${INPUT_PR_NUMBER}")
+        fi
+        uv run --frozen --no-dev python -m app.cli.review_pr "${args[@]}"

@@ -140,9 +140,15 @@ class PartialFindingsError(LLMOutputError):
 class LLMService:
     """Security, performance, best-practice and summary calls for a PR review"""
 
-    def __init__(self, client: LLMClient | None = None):
+    def __init__(
+        self,
+        client: LLMClient | None = None,
+        *,
+        default_model: str | None = None,
+    ):
         # Builds every configured model now, so bad config fails at startup
         self.client = client if client is not None else build_client(settings)
+        self.default_model = settings.LLM_MODEL if default_model is None else default_model
         self.prompts = self._load_prompts()
         logger.info(
             "LLMService initialized with models: "

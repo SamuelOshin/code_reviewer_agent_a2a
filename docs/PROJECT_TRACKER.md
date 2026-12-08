@@ -13,9 +13,9 @@ read this file alone and continue the work.
 | | |
 |---|---|
 | **Current phase** | Phase 2: modernize the core |
-| **Active task** | `P2-12` (done on `fix/code-analyzer-review`) + `code_analyzer.py` hardening (`P2-04` single PR fetch & concurrent per-chunk LLM calls, risk/approval consistency, immutable dedup, telemetry) |
-| **Next action** | Complete Bobby Review audit on `fix/code-analyzer-review` and open/merge PR when ready. Meanwhile: `P3-01` paid two-model run, `P2-06`, `P2-11`, `P2-13`, `P2-05`, `P2-03` |
-| **Working branch** | `fix/code-analyzer-review` (in squad worktree, off `main`). Start each new task on its own branch from `main` |
+| **Active task** | None. `P2-03` (inline PR review comments via GitHub Action, CLI, and optional webhook mode) is `done` on `feat/p2-03-inline-pr-review` (PR #28, verified live on GitHub Actions run `48161122679`, review `6250741505` with 27 inline diff-anchored threads) |
+| **Next action** | Review and merge PR #28 (`feat/p2-03-inline-pr-review`). Then pick up `P2-06` (prompt-injection defense), `P3-01` paid two-model run, `P2-11`, `P2-13`, or `P2-05` |
+| **Working branch** | `feat/p2-03-inline-pr-review` (PR #28, in squad worktree, off `main` `25ab408`). Start each new task on its own branch from `main` |
 | **Blockers** | None. Owner approved running repo code on 2026-11-12. Use `uv` for everything (`uv sync`, `uv run`). If an install fails on a Windows cache file lock, retry or set a different `UV_CACHE_DIR` |
 | **Working rule** | Parallel agents don't edit this file. The coordinating session records their results |
 
@@ -281,7 +281,7 @@ in CI, and the README is accurate.
 |---|---|---|---|---|
 | P2-01 | done | Use schema-enforced structured output through the model layer, with the validated fallback for models without native support, and remove regex JSON extraction. Evidence from the `P1-05` real runs: the findings calls still ask for plain text and parse it, so `LLM_STRUCTURED_OUTPUT_MODE` has no effect on them; `anthropic/claude-haiku-5-5` (via OpenRouter) twice answered "no security issues" in prose around `[]`, which the parser rightly rejects, so the review stayed incomplete. A `{"findings": [...]}` object through native or tool output would make "no issues" unambiguous | Phase 1 | `_extract_json_from_response` is gone. Invalid output follows the fail-closed path |
 | P2-02 | done | Migrate to the official `a2a-sdk` and A2A v1.0, with a correct agent card and auth scheme. Done on PR #24: `a2a-sdk==1.3.1` types, a v1.0 agent card declaring the Bearer scheme, `SendMessage` plus v0.3 `message/send`. The server is still our own JSON-RPC handler; only `SendMessage` is implemented (see `P2-11`) | Phase 1 | An independent A2A client can discover the agent and complete a review |
-| P2-03 | todo | Post inline PR review comments through a GitHub Action or App | D-07 | A real PR shows inline comments on the right lines |
+| P2-03 | done | Post inline PR review comments through a GitHub Action or App. Implemented and verified live on PR #28 (`feat/p2-03-inline-pr-review`): `DiffLineIndex` + `build_github_review` (`app/services/pr_review_poster.py`), `GitHubMCPService.post_pr_review` with commit pinning and 403/422 fallbacks, `CodeAnalyzerService.analyze_pr_with_diffs` (`head_sha`), `app/cli/review_pr.py`, `action.yml`, `.github/workflows/pr-review.yml`, and opt-in `GITHUB_WEBHOOK_INLINE_COMMENTS`. Live GitHub Actions run `48161122679` posted review `6250741505` with 27 inline threads anchored on `RIGHT` diff lines | D-07 | A real PR shows inline comments on the right lines |
 | P2-04 | doing | Fetch PR data once, run LLM calls concurrently, keep references to background tasks. Single PR fetch in `github_mcp.py` and concurrent per-chunk LLM calls (`asyncio.gather`) in `code_analyzer.py` done on `fix/code-analyzer-review`; live before/after timing still open | Phase 1 | One fetch per review. Timing before and after recorded |
 | P2-05 | todo | Remove remaining duplication, narrow exception handling, implement or remove `focus_areas`. Also remove the unused `metrics` dict in `analyze_pr`, the dead `AgentCard` and `AgentSkill` models, and stop deriving severity from `impact` text in `PerformanceChecker.check_file_content` | P2-02 | No repeated task-building blocks. Broad catches only at boundaries |
 | P2-06 | todo | Defend against prompt injection: isolate untrusted content, keep the model's tools read-only, and make verdicts depend on validated findings | P2-01 | Eval cases with injected instructions cannot change the verdict |
@@ -315,13 +315,13 @@ Keep this honest. It records what has actually been proven.
 
 | Check | State | Notes |
 |---|---|---|
-| Test suite | Passing 2026-12-08 | On `fix/code-analyzer-review`: **1215 passed** (including 21 new regression tests in `tests/test_code_analyzer_review_fixes.py`). LLM, GitHub and push calls are mocked; no real provider was called |
-| App startup | Starts in-process | `/`, `/health` (`healthy`), `/ready` and the agent card return 200, with or without `SECRET_KEY`. Real GitHub and LLM calls tested 2026-11-15 through `/rpc` `analyze_pr` on two providers (`P1-05`); the webhook and A2A push paths are still untested against real services |
+| Test suite | Passing 2026-12-08 | On `feat/p2-03-inline-pr-review`: **1250 passed** (including 35 new tests in `tests/test_p203_inline_review.py`). LLM, GitHub and push calls are mocked; no real provider was called |
+| App startup | Starts in-process | `/`, `/health` (`healthy`), `/ready` and the agent card return 200, with or without `SECRET_KEY`. Real GitHub and LLM calls tested 2026-11-15 through `/rpc` `analyze_pr` on two providers (`P1-05`), and on 2026-12-08 through the GitHub Action (`action.yml` / `.github/workflows/pr-review.yml`) on PR #28 using `openai-compatible:anthropic/claude-haiku-5-5` via OpenRouter (posting 27 inline review threads and failing closed as `Incomplete` at `LLM_MAX_DIFF_CHUNKS=8`); the `/webhooks/github` and A2A push paths are still untested against live services |
 | Docker | Passing 2026-11-12 | From `.env.example` copied to `.env`, `docker compose up --build` reached `healthy` (Docker 29.8). `/health` returned 200 from this app. The container runs as `appuser` with no Node.js. Tested on host port 8010, because another local service holds 8000 |
 | CI | Passing 2026-11-13 | Green on GitHub for PR #2 at `549f481` (ruff, pytest with coverage, `pip-audit`). GitGuardian also passed |
 | Radon, vulture | Done | Highest complexity: `DiffParser._parse_file_diff` at 30 and `_parse_hunk` at 22 |
 | Ruff | Passing | `ruff check .` is clean with the rules in `pyproject.toml`. `ruff format` is not enforced yet (`P2-09`) |
-| mypy | 88 errors | 88 on `fix/code-analyzer-review` on 2026-12-08 (`mypy app`; 0 errors in `code_analyzer.py`, `llm_service.py`, `github_mcp.py`, `models/analysis.py`, `webhooks.py`). Lenient config in `pyproject.toml`, not in CI (`P2-09`) |
+| mypy | 88 errors | 88 on `feat/p2-03-inline-pr-review` on 2026-12-08 (`mypy app`; 0 errors in all new/modified files). Lenient config in `pyproject.toml`, not in CI (`P2-09`) |
 | Bandit | **Not run** | Never installed successfully |
 | `pip-audit` | Done 2026-12-08 | Full audit of every locked package, dev included: no known vulnerabilities (`filelock` bumped `4.2.10` -> `4.3.3`). `F-15` is resolved by the dependency refresh |
 | Secret scan | Partial | Pattern scan of history found one JWT, which expired 2025-11-02. Use a dedicated scanner in CI |
@@ -333,6 +333,12 @@ Keep this honest. It records what has actually been proven.
 ## 9. Session log
 
 Newest first. Keep entries short.
+
+### 2026-12-08: `P2-03` inline PR review comments & GitHub Action implemented and verified live
+
+- **Done:** On `feat/p2-03-inline-pr-review` (PR #28, off `main` `25ab408`): added `head_sha` to `CodeAnalysisResult` and `CodeAnalyzerService.analyze_pr_with_diffs`; added `GITHUB_REVIEW_EVENT_MODE`, `GITHUB_REVIEW_MAX_INLINE_COMMENTS`, and `GITHUB_WEBHOOK_INLINE_COMMENTS` in `app/core/config.py` and `.env.example`; implemented `DiffLineIndex`, fail-closed `select_review_event`, and `build_github_review` in `app/services/pr_review_poster.py`; added `GitHubMCPService.post_pr_review` with commit pinning and 403/422 fallbacks and fixed `_extract_files_and_diff` added/removed/renamed headers; wired opt-in inline reviews into `app/routes/webhooks.py`; added `app/cli/review_pr.py`, `action.yml`, `.github/workflows/pr-review.yml`, and 35 tests in `tests/test_p203_inline_review.py`.
+- **Verified:** `ruff check app evals tests` clean; `mypy app` 88 errors (0 in new/modified files); `pytest -q` **1250 passed** (mocked GitHub and LLM). Live GitHub Actions run `48161122679` on PR #28 (`openai-compatible:anthropic/claude-haiku-5-5` via OpenRouter) completed in `108.6s`, reviewing 8 of 18 diff chunks (`P2-01` structured output + `P2-07` chunking), failing closed as `Incomplete` at `LLM_MAX_DIFF_CHUNKS=8`, and posting review `6250741505` with **27 inline review threads** anchored on `RIGHT` diff lines (32 coalesced findings inline, 43 unplaced findings in the review body). Also verified fail-closed `LLMAuthError` path on an earlier bad-key run (`6250641824`), which posted 3 rule-only inline comments with `Failed` banner.
+- **Not verified:** Live `/webhooks/github` inline review delivery (covered by unit tests only).
 
 ### 2026-12-08: `code_analyzer.py` review fixes, `P2-12`, and `P2-04` concurrency
 

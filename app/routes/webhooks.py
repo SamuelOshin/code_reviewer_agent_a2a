@@ -23,6 +23,7 @@ from app.core.config import settings
 from app.core.errors import new_error_id
 from app.services.code_analyzer import CodeAnalyzerService
 from app.services.github_mcp import GitHubMCPService
+from app.services.pr_review_poster import build_github_review
 from app.utils.formatters import SummaryFormatter
 
 logger = logging.getLogger(__name__)
@@ -384,7 +385,11 @@ async def analyze_pr_background(
         logger.info(f"Starting background analysis for PR #{pr_number}")
 
         svc = analyzer if analyzer is not None else CodeAnalyzerService()
-        analysis_result = await svc.analyze_pr(pr_url)
+        if settings.GITHUB_WEBHOOK_INLINE_COMMENTS and hasattr(svc, "analyze_pr_with_diffs"):
+            analysis_result, parsed_diffs = await svc.analyze_pr_with_diffs(pr_url)
+        else:
+            analysis_result = await svc.analyze_pr(pr_url)
+            parsed_diffs = []
         logger.info(
             f"Background analysis completed for PR #{pr_number}: "
             f"risk={analysis_result.risk_level.value}, "
@@ -394,11 +399,31 @@ async def analyze_pr_background(
             f"best_practices={len(analysis_result.best_practice_findings)}"
         )
 
-        comment = _truncate_comment(SummaryFormatter.format_for_github_comment(analysis_result))
         try:
             async with GitHubMCPService() as github:
                 owner, repo, number = github.parse_pr_url(pr_url)
-                await github.post_pr_comment(owner, repo, number, comment)
+                if settings.GITHUB_WEBHOOK_INLINE_COMMENTS:
+                    prepared = build_github_review(
+                        analysis_result,
+                        parsed_diffs,
+                        event_mode=settings.GITHUB_REVIEW_EVENT_MODE,
+                        max_inline_comments=settings.GITHUB_REVIEW_MAX_INLINE_COMMENTS,
+                    )
+                    await github.post_pr_review(
+                        owner,
+                        repo,
+                        number,
+                        body=prepared.body,
+                        event=prepared.event,
+                        comments=prepared.comments,
+                        commit_sha=analysis_result.head_sha,
+                        fallback_body=prepared.fallback_body,
+                    )
+                else:
+                    comment = _truncate_comment(
+                        SummaryFormatter.format_for_github_comment(analysis_result)
+                    )
+                    await github.post_pr_comment(owner, repo, number, comment)
         except Exception as e:
             # Exception text can echo request details; log the type and an id only
             failed = True

@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -202,6 +203,180 @@ class GitHubMCPService:
             logger.error(f"Failed to post comment on {pr_ref(owner, repo)}#{pr_number}: {type(e).__name__}")
             raise GitHubMCPError(f"Failed to post PR comment: {type(e).__name__}") from None
 
+    async def post_pr_review(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        body: str,
+        event: str = "COMMENT",
+        comments: Sequence[Mapping[str, Any]] = (),
+        commit_sha: str | None = None,
+        fallback_body: str | None = None,
+    ) -> dict[str, Any]:
+        """Post a Pull Request review with optional line-anchored inline comments.
+
+        Falls back from `APPROVE`/`REQUEST_CHANGES` to `COMMENT` on 403/422 (for
+        example, GitHub Actions tokens or self-authored PRs) and falls back to a
+        body-only `COMMENT` review if GitHub rejects inline positions with 422.
+        """
+        if not self._client:
+            raise GitHubMCPError("GitHub client not initialized. Use context manager.")
+        if event not in {"COMMENT", "APPROVE", "REQUEST_CHANGES"}:
+            raise ValueError(f"Invalid GitHub review event: {event!r}")
+
+        comment_list = [dict(c) for c in comments]
+
+        try:
+            repository = await self._run_sync(self._client.get_repo, f"{owner}/{repo}")
+            pr = await self._run_sync(repository.get_pull, pr_number)
+
+            commit_obj: Any = None
+            if commit_sha:
+                try:
+                    commit_obj = await self._run_sync(repository.get_commit, commit_sha)
+                except GithubException as e:
+                    if e.status in (404, 422):
+                        logger.warning(
+                            f"Could not resolve commit SHA for {pr_ref(owner, repo)}#{pr_number}: "
+                            f"status={e.status}"
+                        )
+                    else:
+                        raise
+
+            def _create(
+                review_body: str,
+                review_event: str,
+                review_comments: list[dict[str, Any]],
+                use_commit: bool,
+            ) -> Any:
+                kwargs: dict[str, Any] = {
+                    "body": review_body,
+                    "event": review_event,
+                    "comments": review_comments,
+                }
+                if use_commit and commit_obj is not None:
+                    kwargs["commit"] = commit_obj
+                return pr.create_review(**kwargs)
+
+            final_event = event
+            final_comments = comment_list
+            fallback_used = False
+
+            try:
+                review = await self._run_sync(
+                    _create, body, event, comment_list, commit_obj is not None
+                )
+            except GithubException as e:
+                if comment_list:
+                    if e.status in (403, 422) and event != "COMMENT":
+                        logger.warning(
+                            f"PR review event {event} rejected for {pr_ref(owner, repo)}#{pr_number} "
+                            f"(status={e.status}); retrying as COMMENT"
+                        )
+                        final_event = "COMMENT"
+                        try:
+                            review = await self._run_sync(
+                                _create, body, "COMMENT", comment_list, commit_obj is not None
+                            )
+                        except GithubException as e2:
+                            if e2.status == 422:
+                                logger.warning(
+                                    f"Inline PR review comments rejected for "
+                                    f"{pr_ref(owner, repo)}#{pr_number} (status=422); "
+                                    f"retrying without inline comments as {event}"
+                                )
+                                final_comments = []
+                                fallback_used = True
+                                final_event = event
+                                try:
+                                    review = await self._run_sync(
+                                        _create, fallback_body or body, event, [], False
+                                    )
+                                except GithubException as e3:
+                                    if e3.status in (403, 422):
+                                        logger.warning(
+                                            f"PR review event {event} rejected on body-only "
+                                            f"fallback for {pr_ref(owner, repo)}#{pr_number} "
+                                            f"(status={e3.status}); retrying as COMMENT"
+                                        )
+                                        final_event = "COMMENT"
+                                        review = await self._run_sync(
+                                            _create, fallback_body or body, "COMMENT", [], False
+                                        )
+                                    else:
+                                        raise
+                            else:
+                                raise
+                    elif e.status == 422:
+                        logger.warning(
+                            f"Inline PR review comments rejected for "
+                            f"{pr_ref(owner, repo)}#{pr_number} (status=422); "
+                            "retrying without inline comments"
+                        )
+                        final_event = "COMMENT"
+                        final_comments = []
+                        fallback_used = True
+                        review = await self._run_sync(
+                            _create, fallback_body or body, "COMMENT", [], False
+                        )
+                    else:
+                        raise
+                elif e.status == 422 and commit_obj is not None:
+                    logger.warning(
+                        f"PR review commit pin rejected for {pr_ref(owner, repo)}#{pr_number} "
+                        "(status=422); retrying without commit pin"
+                    )
+                    try:
+                        review = await self._run_sync(_create, body, event, [], False)
+                    except GithubException as e2:
+                        if e2.status in (403, 422) and event != "COMMENT":
+                            logger.warning(
+                                f"PR review event {event} rejected for "
+                                f"{pr_ref(owner, repo)}#{pr_number} (status={e2.status}); "
+                                "retrying as COMMENT"
+                            )
+                            final_event = "COMMENT"
+                            review = await self._run_sync(_create, body, "COMMENT", [], False)
+                        else:
+                            raise
+                elif e.status in (403, 422) and event != "COMMENT":
+                    logger.warning(
+                        f"PR review event {event} rejected for {pr_ref(owner, repo)}#{pr_number} "
+                        f"(status={e.status}); retrying as COMMENT"
+                    )
+                    final_event = "COMMENT"
+                    review = await self._run_sync(_create, body, "COMMENT", [], False)
+                else:
+                    raise
+
+            logger.info(
+                f"Posted PR review on {pr_ref(owner, repo)}#{pr_number}: "
+                f"event={final_event}, inline_comments={len(final_comments)}, "
+                f"fallback_used={fallback_used}"
+            )
+            return {
+                "id": getattr(review, "id", None),
+                "event": final_event,
+                "inline_comments_posted": len(final_comments),
+                "fallback_used": fallback_used,
+            }
+        except GithubException as e:
+            logger.error(
+                f"Failed to post PR review on {pr_ref(owner, repo)}#{pr_number}: status={e.status}"
+            )
+            raise GitHubMCPError(f"Failed to post PR review (status {e.status})") from None
+        except Exception as e:
+            error_id = new_error_id()
+            logger.error(
+                f"Failed to post PR review on {pr_ref(owner, repo)}#{pr_number} "
+                f"[error_id={error_id}]: {type(e).__name__}"
+            )
+            raise GitHubMCPError(
+                f"Failed to post PR review ({type(e).__name__}, error id: {error_id})"
+            ) from None
+
     @staticmethod
     def _extract_pull_request_model(pr: Any) -> PullRequest:
         """Convert a PyGithub PullRequest into our PullRequest model (call inside _run_sync)."""
@@ -269,9 +444,19 @@ class GitHubMCPService:
                 )
             )
             if file.patch:
-                diff_parts.append(f"diff --git a/{file.filename} b/{file.filename}")
-                diff_parts.append(f"--- a/{file.filename}")
-                diff_parts.append(f"+++ b/{file.filename}")
+                prev = getattr(file, "previous_filename", None) or file.filename
+                is_added = file.status == "added"
+                is_removed = file.status in ("removed", "deleted")
+                diff_parts.append(f"diff --git a/{prev} b/{file.filename}")
+                if is_added:
+                    diff_parts.append("new file mode 100644")
+                elif is_removed:
+                    diff_parts.append("deleted file mode 100644")
+                elif prev != file.filename:
+                    diff_parts.append(f"rename from {prev}")
+                    diff_parts.append(f"rename to {file.filename}")
+                diff_parts.append("--- /dev/null" if is_added else f"--- a/{prev}")
+                diff_parts.append("+++ /dev/null" if is_removed else f"+++ b/{file.filename}")
                 diff_parts.append(file.patch)
 
         return pr_files, "\n".join(diff_parts)
