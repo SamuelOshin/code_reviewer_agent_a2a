@@ -31,6 +31,7 @@ from app.llm.errors import (
     LLMTimeoutError,
     LLMUnavailableError,
 )
+from app.llm.interface import validate_read_only_tools
 from app.llm.types import LLMResult, ModelCapabilities, ModelSpec, Role, Usage
 
 T = TypeVar("T")
@@ -217,6 +218,7 @@ class PydanticAIClient:
         tools: Sequence[Callable[..., Any]] = (),
     ) -> LLMResult[T]:
         if tools:
+            validate_read_only_tools(tools)
             self.require(role, tools=True)
         agent: Agent[None, Any] = Agent(
             self._models[role],

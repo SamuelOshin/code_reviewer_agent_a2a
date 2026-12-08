@@ -31,6 +31,7 @@ from app.models.a2a import (
 )
 from app.services.code_analyzer import CodeAnalyzerService
 from app.utils.formatters import SummaryFormatter
+from app.utils.markdown import format_cwe_reference, sanitize_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -570,18 +571,23 @@ class MessageHandler:
         # Header
         lines.append("# Pull Request Analysis Report")
         lines.append("")
-        lines.append(f"**PR #{analysis_result.pr_number}**: {analysis_result.pr_title}")
-        lines.append(f"**Author**: {analysis_result.author}")
-        lines.append(f"**Repository**: {analysis_result.repository}")
-        lines.append(f"**URL**: {pr_url}")
+        lines.append(
+            f"**PR #{analysis_result.pr_number}**: "
+            f"{sanitize_markdown(analysis_result.pr_title, single_line=True)}"
+        )
+        lines.append(f"**Author**: {sanitize_markdown(analysis_result.author, single_line=True)}")
+        lines.append(
+            f"**Repository**: {sanitize_markdown(analysis_result.repository, single_line=True)}"
+        )
+        lines.append(f"**URL**: {sanitize_markdown(pr_url, single_line=True)}")
         lines.append("")
-        
+
         # Executive Summary
         lines.append("## Executive Summary")
         lines.append("")
-        lines.append(analysis_result.executive_summary)
+        lines.append(sanitize_markdown(analysis_result.executive_summary))
         lines.append("")
-        
+
         # Risk Assessment
         lines.append("## Risk Assessment")
         lines.append("")
@@ -592,17 +598,17 @@ class MessageHandler:
             lines.append("")
             lines.append("**Why the review is not complete**:")
             for reason in analysis_result.incomplete_reasons:
-                lines.append(f"- {reason}")
+                lines.append(f"- {sanitize_markdown(reason, single_line=True)}")
         lines.append("")
-        
+
         # Key Concerns
         if analysis_result.key_concerns:
             lines.append("## Key Concerns")
             lines.append("")
             for concern in analysis_result.key_concerns:
-                lines.append(f"- {concern}")
+                lines.append(f"- {sanitize_markdown(concern, single_line=True)}")
             lines.append("")
-        
+
         # Statistics
         lines.append("## Statistics")
         lines.append("")
@@ -610,53 +616,58 @@ class MessageHandler:
         lines.append(f"- Lines added: +{analysis_result.lines_added}")
         lines.append(f"- Lines deleted: -{analysis_result.lines_deleted}")
         lines.append("")
-        
+
         # Security Findings
         if analysis_result.security_findings:
             lines.append(f"## 🔒 Security Findings ({len(analysis_result.security_findings)})")
             lines.append("")
             for i, finding in enumerate(analysis_result.security_findings, 1):
-                lines.append(f"### {i}. {finding.title}")
+                safe_file = sanitize_markdown(finding.file, single_line=True).replace("`", "'")
+                lines.append(f"### {i}. {sanitize_markdown(finding.title, single_line=True)}")
                 lines.append(f"**Severity**: {finding.severity.upper()}")
-                lines.append(f"**File**: `{finding.file}` (Line {finding.line_number})")
+                lines.append(f"**File**: `{safe_file}` (Line {finding.line_number})")
                 lines.append("")
-                lines.append(f"**Description**: {finding.description}")
+                lines.append(f"**Description**: {sanitize_markdown(finding.description)}")
                 lines.append("")
-                lines.append(f"**Recommendation**: {finding.recommendation}")
+                lines.append(f"**Recommendation**: {sanitize_markdown(finding.recommendation)}")
                 if finding.cwe_id:
-                    lines.append(f"**CWE ID**: {finding.cwe_id}")
+                    lines.append(f"**CWE ID**: {format_cwe_reference(finding.cwe_id)}")
                 lines.append("")
-        
+
         # Performance Findings
         if analysis_result.performance_findings:
             lines.append(f"## ⚡ Performance Findings ({len(analysis_result.performance_findings)})")
             lines.append("")
             for i, finding in enumerate(analysis_result.performance_findings, 1):
-                lines.append(f"### {i}. {finding.title}")
+                safe_file = sanitize_markdown(finding.file, single_line=True).replace("`", "'")
+                lines.append(f"### {i}. {sanitize_markdown(finding.title, single_line=True)}")
                 lines.append(f"**Severity**: {finding.severity.upper()}")
-                lines.append(f"**File**: `{finding.file}`")
+                lines.append(f"**File**: `{safe_file}`")
                 lines.append("")
-                lines.append(f"**Description**: {finding.description}")
+                lines.append(f"**Description**: {sanitize_markdown(finding.description)}")
                 lines.append("")
-                lines.append(f"**Impact**: {finding.impact}")
+                lines.append(f"**Impact**: {sanitize_markdown(finding.impact, single_line=True)}")
                 lines.append("")
-                lines.append(f"**Recommendation**: {finding.recommendation}")
+                lines.append(f"**Recommendation**: {sanitize_markdown(finding.recommendation)}")
                 lines.append("")
-        
+
         # Best Practice Findings
         if analysis_result.best_practice_findings:
             lines.append(f"## 📚 Best Practice Findings ({len(analysis_result.best_practice_findings)})")
             lines.append("")
             for i, finding in enumerate(analysis_result.best_practice_findings, 1):
-                lines.append(f"### {i}. {finding.title}")
-                lines.append(f"**Category**: {finding.category}")
+                lines.append(f"### {i}. {sanitize_markdown(finding.title, single_line=True)}")
+                lines.append(
+                    f"**Category**: {sanitize_markdown(finding.category, single_line=True)}"
+                )
                 lines.append(f"**Severity**: {finding.severity.upper()}")
                 if finding.file:
-                    lines.append(f"**File**: `{finding.file}`")
+                    safe_file = sanitize_markdown(finding.file, single_line=True).replace("`", "'")
+                    lines.append(f"**File**: `{safe_file}`")
                 lines.append("")
-                lines.append(f"**Description**: {finding.description}")
+                lines.append(f"**Description**: {sanitize_markdown(finding.description)}")
                 lines.append("")
-                lines.append(f"**Recommendation**: {finding.recommendation}")
+                lines.append(f"**Recommendation**: {sanitize_markdown(finding.recommendation)}")
                 lines.append("")
         
         # Footer
