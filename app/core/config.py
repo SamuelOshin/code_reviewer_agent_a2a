@@ -49,6 +49,15 @@ class Settings(BaseSettings):
     # Required and non-empty (P1-07): every webhook must carry a valid HMAC signature.
     # Without it anyone could forge pull_request events and make the bot comment.
     GITHUB_WEBHOOK_SECRET: str
+    # Inline PR review mode (P2-03): "comment" (default, always safe for Actions
+    # GITHUB_TOKEN and self-PR PATs) or "verdict" (maps complete approvals to
+    # APPROVE and blocking verdicts to REQUEST_CHANGES; incomplete stays COMMENT).
+    GITHUB_REVIEW_EVENT_MODE: str = "comment"
+    # Maximum inline review threads posted per PR review (0 posts body-only review).
+    GITHUB_REVIEW_MAX_INLINE_COMMENTS: int = Field(default=30, ge=0, le=100)
+    # When True, /webhooks/github posts a PR review with inline comments instead of
+    # a single issue summary comment.
+    GITHUB_WEBHOOK_INLINE_COMMENTS: bool = False
 
     # API access (P1-07, F-04). Callers of /rpc and /a2a/* must send
     # "Authorization: Bearer <API_KEY>". Required, at least MIN_API_KEY_LENGTH
@@ -190,6 +199,14 @@ class Settings(BaseSettings):
                     "with no path; '*' is not allowed"
                 )
         return value
+
+    @field_validator("GITHUB_REVIEW_EVENT_MODE")
+    @classmethod
+    def _valid_review_event_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"comment", "verdict"}:
+            raise ValueError("GITHUB_REVIEW_EVENT_MODE must be 'comment' or 'verdict'")
+        return normalized
 
     @model_validator(mode="after")
     def _budget_below_blocking_timeout(self) -> "Settings":

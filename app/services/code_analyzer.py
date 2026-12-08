@@ -154,17 +154,27 @@ class CodeAnalyzerService:
     async def analyze_pr(self, pr_url: str) -> CodeAnalysisResult:
         """
         Analyze a GitHub Pull Request
-        
+
         Args:
             pr_url: Full GitHub PR URL (e.g., https://github.com/owner/repo/pull/123)
-            
+
         Returns:
             Complete CodeAnalysisResult with all findings and recommendations
-            
+
         Raises:
             AnalysisError: If an unexpected internal error occurs
             GitHubMCPError: If GitHub data fetch fails
             LLMError: If a pre-step LLM error is raised outside the step handlers
+        """
+        result, _ = await self.analyze_pr_with_diffs(pr_url)
+        return result
+
+    async def analyze_pr_with_diffs(self, pr_url: str) -> tuple[CodeAnalysisResult, list[FileDiff]]:
+        """
+        Analyze a GitHub Pull Request and return both the result and parsed diffs.
+
+        Reuses the single GitHub PR fetch so inline review callers can anchor
+        findings to diff hunks without refetching the PR.
         """
         start_time = time.monotonic()
 
@@ -431,17 +441,26 @@ class CodeAnalyzerService:
             repository = self._extract_repository(pr_data.html_url, pr_url)
             raw_models_by_role = self.llm_service.models_by_role()
             models_by_role = raw_models_by_role if isinstance(raw_models_by_role, dict) else {}
-            configured_model = settings.LLM_MODEL or models_by_role.get("security", "")
-            configured_provider = (
-                settings.LLM_PROVIDER
-                or (configured_model.partition(":")[0].strip().lower() if ":" in configured_model else "")
+            svc_model = getattr(self.llm_service, "default_model", None)
+            configured_model = (
+                (svc_model if isinstance(svc_model, str) and svc_model else settings.LLM_MODEL)
+                or models_by_role.get("security", "")
             )
+            configured_provider = (
+                configured_model.partition(":")[0].strip().lower()
+                if ":" in configured_model
+                else settings.LLM_PROVIDER
+            )
+
+            raw_sha = pr_data.head.get("sha") if isinstance(pr_data.head, dict) else None
+            head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
 
             result = CodeAnalysisResult(
                 pr_number=pr_data.number,
                 pr_title=pr_data.title,
                 author=pr_data.user.login if pr_data.user else "unknown",
                 repository=repository,
+                head_sha=head_sha,
                 executive_summary=executive_summary,
                 risk_level=risk_level,
                 security_findings=all_security_issues,
@@ -472,7 +491,7 @@ class CodeAnalyzerService:
                 f"Analysis completed in {analysis_duration:.2f}s - Status: {status.value}, "
                 f"Risk: {risk_level.value}, Recommendation: {approval_recommendation.value}"
             )
-            return result
+            return result, parsed_diffs
 
         except GitHubMCPError as e:
             logger.error(f"GitHub MCP error during analysis: {type(e).__name__}")
