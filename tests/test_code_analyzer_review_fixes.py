@@ -380,3 +380,142 @@ class TestTelemetryAndBanners:
 
         assert result.status == AnalysisStatus.FAILED
         assert result.key_concerns[0].startswith("❌ FAILED:")
+
+
+class TestBobbyReviewProbeRegressions:
+    @pytest.mark.asyncio
+    async def test_a_dir_and_root_file_are_not_collapsed_during_merge(self):
+        diff = (
+            "diff --git a/utils.py b/utils.py\n"
+            "--- a/utils.py\n+++ b/utils.py\n@@ -1,1 +1,2 @@\n+eval(user_input)\n"
+            "diff --git a/a/utils.py b/a/utils.py\n"
+            "--- a/a/utils.py\n+++ b/a/utils.py\n@@ -1,1 +1,2 @@\n+eval(other_input)\n"
+        )
+        files = [
+            _make_pr_file("utils.py", patch="@@ -1,1 +1,2 @@\n+eval(user_input)"),
+            _make_pr_file("a/utils.py", patch="@@ -1,1 +1,2 @@\n+eval(other_input)"),
+        ]
+        llm_sec = [
+            SecurityIssue(
+                severity=Severity.CRITICAL,
+                title="Command injection via custom_sink",
+                description="d",
+                file="a/utils.py",
+                line_number=2,
+                recommendation="r",
+                cwe_id="CWE-78",
+            )
+        ]
+        analyzer = CodeAnalyzerService(
+            llm_service=_fake_llm_service(security=llm_sec),
+            github_service_factory=_github_factory(diff, files),
+        )
+        result = await analyzer.analyze_pr(PR_URL)
+        assert {f.file for f in result.security_findings} >= {"utils.py", "a/utils.py"}
+
+    def test_standalone_merge_is_symmetric_for_b_prefix(self):
+        analyzer = CodeAnalyzerService(llm_service=_fake_llm_service())
+        b_first = analyzer._merge_security_issues(
+            [],
+            [
+                sec(Severity.HIGH, title="SQL injection", file="b/app/utils.py", line=5),
+                sec(Severity.CRITICAL, title="SQL injection", file="app/utils.py", line=5),
+            ],
+        )
+        assert len(b_first) == 1
+        assert b_first[0].severity == Severity.CRITICAL
+
+        bp_b_first = analyzer._merge_best_practice_issues(
+            [
+                BestPracticeIssue(
+                    category="naming", severity=Severity.LOW, title="Rename var",
+                    description="d", file="b/app/utils.py", line_number=5, recommendation="r",
+                ),
+                BestPracticeIssue(
+                    category="naming", severity=Severity.HIGH, title="Rename var",
+                    description="d", file="app/utils.py", line_number=5, recommendation="r",
+                ),
+            ]
+        )
+        assert len(bp_b_first) == 1
+        assert bp_b_first[0].severity == Severity.HIGH
+
+    @pytest.mark.asyncio
+    async def test_grounded_critical_finding_survives_100_ungrounded_critical_findings(self):
+        ungrounded = [
+            sec(Severity.CRITICAL, title=f"Ghost {i}", file="nonexistent.py", line=i + 1)
+            for i in range(MAX_LLM_FINDINGS_PER_ROLE)
+        ]
+        grounded = sec(Severity.CRITICAL, title="Real SQLi", file="app/utils.py", line=1)
+        files = [_make_pr_file("app/utils.py", patch="@@ -1 +1 @@\n+x")]
+        analyzer = CodeAnalyzerService(
+            llm_service=_fake_llm_service(security=[*ungrounded, grounded]),
+            github_service_factory=_github_factory(SAFE_DIFF, files),
+        )
+        result = await analyzer.analyze_pr(PR_URL)
+        assert any(f.file == "app/utils.py" and f.title == "Real SQLi" for f in result.security_findings)
+        assert result.risk_level == RiskLevel.CRITICAL
+        assert result.approval_recommendation == ApprovalRecommendation.REJECT
+
+    def test_normalize_path_handles_slash_dot_and_prefix_combinations(self):
+        known = {"app/utils.py", ".env"}
+        assert CodeAnalyzerService._normalize_path("/./app/utils.py", known) == "app/utils.py"
+        assert CodeAnalyzerService._normalize_path("/b/app/utils.py", known) == "app/utils.py"
+        assert CodeAnalyzerService._normalize_path("/a/app/utils.py", known) == "app/utils.py"
+        assert CodeAnalyzerService._normalize_path(".env", known) == ".env"
+
+    @pytest.mark.asyncio
+    async def test_get_pr_with_diff_safe_logging(self, caplog):
+        import logging
+
+        from github import GithubException
+
+        from app.core.exceptions import GitHubMCPError
+
+        sentinel = "SECRET-GH-BODY-SENTINEL"
+        svc = GitHubMCPService()
+        svc._client = MagicMock()
+        svc._client.get_repo.side_effect = GithubException(502, {"message": sentinel}, None)
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(GitHubMCPError) as exc:
+                await svc.get_pr_with_diff("octo", "repo", 42)
+        assert sentinel not in str(exc.value)
+        assert sentinel not in caplog.text
+
+        svc._client.get_repo.side_effect = RuntimeError(sentinel)
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(GitHubMCPError) as exc2:
+                await svc.get_pr_with_diff("octo", "repo", 42)
+        assert sentinel not in str(exc2.value)
+        assert sentinel not in caplog.text
+
+    def test_webhook_reuses_app_state_code_analyzer(self, test_app, client, webhook_secret, monkeypatch):
+        import hashlib
+        import hmac
+        import json
+
+        from app.routes import webhooks
+
+        shared = MagicMock()
+        shared.analyze_pr = AsyncMock(side_effect=RuntimeError("stop-early"))
+        test_app.state.code_analyzer = shared
+        monkeypatch.setattr(
+            webhooks, "CodeAnalyzerService", MagicMock(side_effect=AssertionError("must reuse"))
+        )
+
+        body = json.dumps(
+            {"action": "opened", "pull_request": {"number": 42, "html_url": PR_URL}}
+        ).encode()
+        sig = "sha256=" + hmac.new(webhook_secret.encode(), body, hashlib.sha256).hexdigest()
+        res = client.post(
+            "/webhooks/github",
+            content=body,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": sig,
+                "Content-Type": "application/json",
+            },
+        )
+        assert res.status_code == 200
+        shared.analyze_pr.assert_awaited_once_with(PR_URL)
+

@@ -315,13 +315,13 @@ class CodeAnalyzerService:
 
                     # Step 6: Merge and deduplicate findings
                     all_security_issues = self._merge_security_issues(
-                        rule_security_issues, llm_security_issues
+                        rule_security_issues, llm_security_issues, known_files=known_files
                     )
                     all_performance_issues = self._merge_performance_issues(
-                        rule_performance_issues, llm_performance_issues
+                        rule_performance_issues, llm_performance_issues, known_files=known_files
                     )
                     all_best_practice_issues = self._merge_best_practice_issues(
-                        llm_best_practice_issues
+                        llm_best_practice_issues, known_files=known_files
                     )
 
                     # P1-22: whether every findings step failed because the model was
@@ -389,7 +389,14 @@ class CodeAnalyzerService:
             risk_level = self._calculate_risk_level(
                 grounded_security, grounded_performance, grounded_best_practice
             )
-            if risk_level == RiskLevel.MINIMAL and (all_security_issues or all_performance_issues):
+            if risk_level == RiskLevel.MINIMAL and (
+                all_security_issues
+                or all_performance_issues
+                or any(
+                    b.severity in (Severity.CRITICAL, Severity.HIGH)
+                    for b in all_best_practice_issues
+                )
+            ):
                 risk_level = RiskLevel.LOW
 
             approval_recommendation = self._determine_approval(
@@ -514,16 +521,27 @@ class CodeAnalyzerService:
         return parsed_diffs, file_changes, rule_security_issues, rule_performance_issues
 
     @staticmethod
-    def _normalize_path(path: str, known_files: set[str] | None = None) -> str:
+    def _strip_dot_slash(path: str) -> str:
+        while path.startswith("./"):
+            path = path[2:]
+        return path
+
+    @classmethod
+    def _normalize_path(cls, path: str, known_files: set[str] | None = None) -> str:
         cleaned = path.replace("\\", "/").strip()
         while "//" in cleaned:
             cleaned = cleaned.replace("//", "/")
-        while cleaned.startswith("./"):
-            cleaned = cleaned[2:]
+        cleaned = cls._strip_dot_slash(cleaned)
         if known_files and cleaned not in known_files:
-            for prefix in ("/", "a/", "b/"):
-                if cleaned.startswith(prefix) and cleaned[len(prefix) :] in known_files:
-                    return cleaned[len(prefix) :]
+            no_leading_slash = cls._strip_dot_slash(cleaned.lstrip("/"))
+            candidates = [no_leading_slash]
+            for base in (cleaned, no_leading_slash):
+                for prefix in ("a/", "b/"):
+                    if base.startswith(prefix):
+                        candidates.append(cls._strip_dot_slash(base[len(prefix) :]))
+            for candidate in candidates:
+                if candidate in known_files:
+                    return candidate
         return cleaned
 
     @staticmethod
@@ -548,28 +566,30 @@ class CodeAnalyzerService:
         known_files: set[str],
         incomplete_reasons: list[str],
     ) -> list[IssueT]:
-        if len(findings) > MAX_LLM_FINDINGS_PER_ROLE:
-            incomplete_reasons.append(
-                f"{step_name} reported {len(findings)} findings; "
-                f"kept the top {MAX_LLM_FINDINGS_PER_ROLE} by severity."
-            )
-            findings = sorted(
-                findings,
-                key=lambda item: SEVERITY_RANK.get(getattr(item, "severity", Severity.INFO), 0),
-                reverse=True,
-            )[:MAX_LLM_FINDINGS_PER_ROLE]
-        if not known_files:
-            return list(findings)
-        normalized: list[IssueT] = []
+        prepared: list[IssueT] = []
         for item in findings:
             file_path = getattr(item, "file", None)
-            if isinstance(file_path, str):
+            if known_files and isinstance(file_path, str):
                 norm_file = self._normalize_path(file_path, known_files)
                 if norm_file != file_path and hasattr(item, "model_copy"):
-                    normalized.append(item.model_copy(update={"file": norm_file}))
+                    prepared.append(item.model_copy(update={"file": norm_file}))
                     continue
-            normalized.append(item)
-        return normalized
+            prepared.append(item)
+        if len(prepared) > MAX_LLM_FINDINGS_PER_ROLE:
+            incomplete_reasons.append(
+                f"{step_name} reported {len(prepared)} findings; "
+                f"kept the top {MAX_LLM_FINDINGS_PER_ROLE} by severity."
+            )
+            # Prioritize grounded findings on real PR files over ungrounded ones
+            prepared = sorted(
+                prepared,
+                key=lambda item: (
+                    getattr(item, "file", None) in known_files if known_files else True,
+                    SEVERITY_RANK.get(getattr(item, "severity", Severity.INFO), 0),
+                ),
+                reverse=True,
+            )[:MAX_LLM_FINDINGS_PER_ROLE]
+        return prepared
 
     @staticmethod
     def _extract_repository(html_url: str, fallback_url: str) -> str:
@@ -637,11 +657,18 @@ class CodeAnalyzerService:
         self,
         existing: SecurityIssue | PerformanceIssue,
         candidate: SecurityIssue | PerformanceIssue,
+        known_files: set[str] | None = None,
     ) -> bool:
-        existing_file = self._normalize_path(existing.file)
-        candidate_file = self._normalize_path(candidate.file, {existing_file})
+        existing_file = self._normalize_path(existing.file, known_files)
+        candidate_file = self._normalize_path(candidate.file, known_files)
         if existing_file != candidate_file:
-            return False
+            if known_files is not None:
+                return False
+            if (
+                self._normalize_path(candidate.file, {existing_file}) != existing_file
+                and self._normalize_path(existing.file, {candidate_file}) != candidate_file
+            ):
+                return False
         if existing.line_number is None and candidate.line_number is None:
             return self._normalize_title(existing.title) == self._normalize_title(candidate.title)
         if existing.line_number != candidate.line_number:
@@ -656,6 +683,7 @@ class CodeAnalyzerService:
         self,
         rule_issues: list[SecurityIssue],
         llm_issues: list[SecurityIssue],
+        known_files: set[str] | None = None,
     ) -> list[SecurityIssue]:
         """Merge and deduplicate security issues without mutating inputs."""
         merged = list(rule_issues)
@@ -663,7 +691,7 @@ class CodeAnalyzerService:
         for llm_issue in llm_issues:
             matched_idx: int | None = None
             for idx, existing in enumerate(merged):
-                if self._is_duplicate_issue(existing, llm_issue):
+                if self._is_duplicate_issue(existing, llm_issue, known_files=known_files):
                     matched_idx = idx
                     break
 
@@ -693,6 +721,7 @@ class CodeAnalyzerService:
         self,
         rule_issues: list[PerformanceIssue],
         llm_issues: list[PerformanceIssue],
+        known_files: set[str] | None = None,
     ) -> list[PerformanceIssue]:
         """Merge and deduplicate performance issues without mutating inputs."""
         merged = list(rule_issues)
@@ -700,7 +729,7 @@ class CodeAnalyzerService:
         for llm_issue in llm_issues:
             matched_idx: int | None = None
             for idx, existing in enumerate(merged):
-                if self._is_duplicate_issue(existing, llm_issue):
+                if self._is_duplicate_issue(existing, llm_issue, known_files=known_files):
                     matched_idx = idx
                     break
 
@@ -729,13 +758,19 @@ class CodeAnalyzerService:
     def _merge_best_practice_issues(
         self,
         llm_issues: list[BestPracticeIssue],
+        known_files: set[str] | None = None,
     ) -> list[BestPracticeIssue]:
         """Deduplicate best-practice issues on normalized path, line and title, sorted by severity."""
         merged: dict[tuple[str, int | None, str], BestPracticeIssue] = {}
+        effective_known = known_files if known_files is not None else {
+            self._normalize_path(issue.file)
+            for issue in llm_issues
+            if not self._normalize_path(issue.file).startswith(("a/", "b/"))
+        }
 
         for issue in llm_issues:
             key = (
-                self._normalize_path(issue.file),
+                self._normalize_path(issue.file, effective_known),
                 issue.line_number,
                 self._normalize_title(issue.title),
             )

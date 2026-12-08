@@ -315,7 +315,7 @@ Keep this honest. It records what has actually been proven.
 
 | Check | State | Notes |
 |---|---|---|
-| Test suite | Passing 2026-12-08 | On `fix/code-analyzer-review`: **1209 passed** (including 15 new regression tests in `tests/test_code_analyzer_review_fixes.py`). LLM, GitHub and push calls are mocked; no real provider was called |
+| Test suite | Passing 2026-12-08 | On `fix/code-analyzer-review`: **1215 passed** (including 21 new regression tests in `tests/test_code_analyzer_review_fixes.py`). LLM, GitHub and push calls are mocked; no real provider was called |
 | App startup | Starts in-process | `/`, `/health` (`healthy`), `/ready` and the agent card return 200, with or without `SECRET_KEY`. Real GitHub and LLM calls tested 2026-11-15 through `/rpc` `analyze_pr` on two providers (`P1-05`); the webhook and A2A push paths are still untested against real services |
 | Docker | Passing 2026-11-12 | From `.env.example` copied to `.env`, `docker compose up --build` reached `healthy` (Docker 29.8). `/health` returned 200 from this app. The container runs as `appuser` with no Node.js. Tested on host port 8010, because another local service holds 8000 |
 | CI | Passing 2026-11-13 | Green on GitHub for PR #2 at `549f481` (ruff, pytest with coverage, `pip-audit`). GitGuardian also passed |
@@ -337,7 +337,7 @@ Newest first. Keep entries short.
 ### 2026-12-08: `code_analyzer.py` review fixes, `P2-12`, and `P2-04` concurrency
 
 - **Done:** On `fix/code-analyzer-review` (off `main`): single PR/files fetch in `github_mcp.py`; concurrent per-chunk LLM calls (`asyncio.gather`) and `asyncio.to_thread` diff parsing/rules in `code_analyzer.py`; fail-closed detection and short-circuiting for GitHub-omitted patchless files (`P2-12`); fixed `CRITICAL` performance risk/approval policy; immutable deduplication with Jaccard title matching and normalized paths; per-role findings cap (`MAX_LLM_FINDINGS_PER_ROLE = 100`) and grounding guard for risk/approval; task-isolated LLM telemetry on `CodeAnalysisResult`; constructor DI and shared `app.state.code_analyzer` reuse in `main.py`, `message_handler.py`, and `webhooks.py`; chunk-scoped file list in `llm_service.py`.
-- **Verified:** `ruff check app evals tests` clean; `mypy app` 88 errors (0 in modified files); `pytest -q` **1209 passed** (with mocked GitHub and LLM).
+- **Verified:** `ruff check app evals tests` clean; `mypy app` 88 errors (0 in modified files); `pytest -q` **1215 passed** (with mocked GitHub and LLM).
 - **Not verified:** Live GitHub and LLM provider calls (before/after wall-clock timing for `P2-04`).
 
 ### 2026-11-25: `P3-01` eval harness built and reviewed (paid comparison pending)
