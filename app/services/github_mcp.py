@@ -202,6 +202,80 @@ class GitHubMCPService:
             logger.error(f"Failed to post comment on {pr_ref(owner, repo)}#{pr_number}: {type(e).__name__}")
             raise GitHubMCPError(f"Failed to post PR comment: {type(e).__name__}") from None
 
+    @staticmethod
+    def _extract_pull_request_model(pr: Any) -> PullRequest:
+        """Convert a PyGithub PullRequest into our PullRequest model (call inside _run_sync)."""
+        from app.models.github import GitHubUser
+
+        return PullRequest(
+            id=pr.id,
+            number=pr.number,
+            title=pr.title,
+            body=pr.body or "",
+            state=pr.state,
+            user=GitHubUser(
+                login=pr.user.login,
+                id=pr.user.id,
+                avatar_url=pr.user.avatar_url,
+                html_url=pr.user.html_url,
+                type=pr.user.type,
+                site_admin=pr.user.site_admin,
+            ),
+            created_at=pr.created_at,
+            updated_at=pr.updated_at,
+            merged_at=pr.merged_at,
+            closed_at=pr.closed_at,
+            html_url=pr.html_url,
+            diff_url=pr.diff_url,
+            patch_url=pr.patch_url,
+            head={
+                "ref": pr.head.ref,
+                "sha": pr.head.sha,
+                "label": pr.head.label,
+                "repo": pr.head.repo.full_name if pr.head.repo else None,
+            },
+            base={
+                "ref": pr.base.ref,
+                "sha": pr.base.sha,
+                "label": pr.base.label,
+                "repo": pr.base.repo.full_name if pr.base.repo else None,
+            },
+            additions=pr.additions,
+            deletions=pr.deletions,
+            changed_files=pr.changed_files,
+            commits=pr.commits,
+            mergeable=pr.mergeable,
+            mergeable_state=pr.mergeable_state,
+            merged=pr.merged,
+            draft=pr.draft,
+        )
+
+    @staticmethod
+    def _extract_files_and_diff(raw_files: list[Any]) -> tuple[list[PullRequestFile], str]:
+        """Build PullRequestFile models and the unified diff from one PyGithub file list."""
+        pr_files: list[PullRequestFile] = []
+        diff_parts: list[str] = []
+
+        for file in raw_files:
+            patch = file.patch or ""
+            pr_files.append(
+                PullRequestFile(
+                    filename=file.filename,
+                    status=file.status,
+                    additions=file.additions,
+                    deletions=file.deletions,
+                    changes=file.changes,
+                    patch=patch,
+                )
+            )
+            if file.patch:
+                diff_parts.append(f"diff --git a/{file.filename} b/{file.filename}")
+                diff_parts.append(f"--- a/{file.filename}")
+                diff_parts.append(f"+++ b/{file.filename}")
+                diff_parts.append(file.patch)
+
+        return pr_files, "\n".join(diff_parts)
+
     async def get_pull_request(
         self, 
         owner: str, 
@@ -232,56 +306,7 @@ class GitHubMCPService:
             repository = await self._run_sync(self._client.get_repo, f"{owner}/{repo}")
             pr = await self._run_sync(repository.get_pull, pr_number)
             
-            # Access attributes in thread pool too (they might make API calls)
-            def _extract_pr_data():
-                from app.models.github import GitHubUser
-                return {
-                    "id": pr.id,
-                    "number": pr.number,
-                    "title": pr.title,
-                    "body": pr.body or "",
-                    "state": pr.state,
-                    "user": GitHubUser(
-                        login=pr.user.login,
-                        id=pr.user.id,
-                        avatar_url=pr.user.avatar_url,
-                        html_url=pr.user.html_url,
-                        type=pr.user.type,
-                        site_admin=pr.user.site_admin
-                    ),
-                    "created_at": pr.created_at,
-                    "updated_at": pr.updated_at,
-                    "merged_at": pr.merged_at,
-                    "closed_at": pr.closed_at,
-                    "html_url": pr.html_url,
-                    "diff_url": pr.diff_url,
-                    "patch_url": pr.patch_url,
-                    "head": {
-                        "ref": pr.head.ref,
-                        "sha": pr.head.sha,
-                        "label": pr.head.label,
-                        "repo": pr.head.repo.full_name if pr.head.repo else None
-                    },
-                    "base": {
-                        "ref": pr.base.ref,
-                        "sha": pr.base.sha,
-                        "label": pr.base.label,
-                        "repo": pr.base.repo.full_name if pr.base.repo else None
-                    },
-                    "additions": pr.additions,
-                    "deletions": pr.deletions,
-                    "changed_files": pr.changed_files,
-                    "commits": pr.commits,
-                    "mergeable": pr.mergeable,
-                    "mergeable_state": pr.mergeable_state,
-                    "merged": pr.merged,
-                    "draft": pr.draft
-                }
-            
-            pr_data = await self._run_sync(_extract_pr_data)
-            
-            # Convert PyGithub PR to our PullRequest model
-            return PullRequest(**pr_data)
+            return await self._run_sync(self._extract_pull_request_model, pr)
         except GithubException as e:
             # Status only: str(e) carries the GitHub response body (P1-17)
             logger.error(f"Failed to fetch PR {pr_ref(owner, repo)}#{pr_number}: status={e.status}")
@@ -319,18 +344,8 @@ class GitHubMCPService:
             pr = await self._run_sync(repository.get_pull, pr_number)
             
             # Get diff by fetching files and aggregating patches
-            files = await self._run_sync(lambda: list(pr.get_files()))
-            diff_parts = []
-            
-            for file in files:
-                if file.patch:
-                    # Construct unified diff header
-                    diff_parts.append(f"diff --git a/{file.filename} b/{file.filename}")
-                    diff_parts.append(f"--- a/{file.filename}")
-                    diff_parts.append(f"+++ b/{file.filename}")
-                    diff_parts.append(file.patch)
-            
-            diff = "\n".join(diff_parts)
+            raw_files = await self._run_sync(lambda: list(pr.get_files()))
+            _, diff = self._extract_files_and_diff(raw_files)
             logger.info(f"Fetched diff ({len(diff)} chars) for PR {pr_ref(owner, repo)}#{pr_number}")
             return diff
         except GithubException as e:
@@ -368,19 +383,8 @@ class GitHubMCPService:
             # Run blocking calls in thread pool
             repository = await self._run_sync(self._client.get_repo, f"{owner}/{repo}")
             pr = await self._run_sync(repository.get_pull, pr_number)
-            files = await self._run_sync(lambda: list(pr.get_files()))
-            
-            # Convert PyGithub files to our PullRequestFile models
-            pr_files = []
-            for file in files:
-                pr_files.append(PullRequestFile(
-                    filename=file.filename,
-                    status=file.status,
-                    additions=file.additions,
-                    deletions=file.deletions,
-                    changes=file.changes,
-                    patch=file.patch or ""
-                ))
+            raw_files = await self._run_sync(lambda: list(pr.get_files()))
+            pr_files, _ = self._extract_files_and_diff(raw_files)
             
             logger.info(f"Fetched {len(pr_files)} files for PR {pr_ref(owner, repo)}#{pr_number}")
             return pr_files
@@ -487,7 +491,7 @@ class GitHubMCPService:
         pr_number: int
     ) -> tuple[PullRequest, PullRequestDiff]:
         """
-        Fetch both PR details and diff in one call
+        Fetch both PR details, changed files, and diff in a single GitHub fetch (P2-04).
         
         Args:
             owner: Repository owner
@@ -497,17 +501,34 @@ class GitHubMCPService:
         Returns:
             Tuple of (PullRequest, PullRequestDiff)
         """
-        pr = await self.get_pull_request(owner, repo, pr_number)
-        files = await self.list_pr_files(owner, repo, pr_number)
-        diff_content = await self.get_pr_diff(owner, repo, pr_number)
-        
-        diff = PullRequestDiff(
-            pr_number=pr_number,
-            total_additions=pr.additions,
-            total_deletions=pr.deletions,
-            total_changes=pr.additions + pr.deletions,
-            files=files,
-            raw_diff=diff_content
-        )
-        
-        return pr, diff
+        if not self._client:
+            raise GitHubMCPError("GitHub client not initialized. Use context manager.")
+
+        try:
+            logger.info(f"Fetching PR, files, and diff for {pr_ref(owner, repo)}#{pr_number}")
+            repository = await self._run_sync(self._client.get_repo, f"{owner}/{repo}")
+            raw_pr = await self._run_sync(repository.get_pull, pr_number)
+            pr = await self._run_sync(self._extract_pull_request_model, raw_pr)
+            raw_files = await self._run_sync(lambda: list(raw_pr.get_files()))
+            files, diff_content = self._extract_files_and_diff(raw_files)
+
+            diff = PullRequestDiff(
+                pr_number=pr_number,
+                total_additions=pr.additions,
+                total_deletions=pr.deletions,
+                total_changes=pr.additions + pr.deletions,
+                files=files,
+                raw_diff=diff_content,
+            )
+            return pr, diff
+        except GithubException as e:
+            # Status only: str(e) carries the GitHub response body (P1-17)
+            logger.error(f"Failed to fetch PR {pr_ref(owner, repo)}#{pr_number}: status={e.status}")
+            raise GitHubMCPError(f"Failed to fetch PR (status {e.status})") from None
+        except Exception as e:
+            error_id = new_error_id()
+            logger.error(
+                f"Failed to fetch PR {pr_ref(owner, repo)}#{pr_number} "
+                f"[error_id={error_id}]: {type(e).__name__}"
+            )
+            raise GitHubMCPError(f"Failed to fetch PR (error id: {error_id})") from None

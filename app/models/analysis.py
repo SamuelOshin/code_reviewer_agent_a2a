@@ -62,7 +62,7 @@ class SecurityIssue(BaseModel):
     code_snippet: str | None = None
     recommendation: str
     cwe_id: str | None = None  # Common Weakness Enumeration ID
-    references: list[str] = []
+    references: list[str] = Field(default_factory=list)
 
 
 class PerformanceIssue(BaseModel):
@@ -88,7 +88,7 @@ class BestPracticeIssue(BaseModel):
     line_number: int | None = None
     code_snippet: str | None = None
     recommendation: str
-    references: list[str] = []
+    references: list[str] = Field(default_factory=list)
 
 
 def _severity_from_impact(finding: dict[str, Any]) -> None:
@@ -215,9 +215,9 @@ class CodeAnalysisResult(BaseModel):
     risk_level: RiskLevel
     
     # Findings
-    security_findings: list[SecurityIssue] = []
-    performance_findings: list[PerformanceIssue] = []
-    best_practice_findings: list[BestPracticeIssue] = []
+    security_findings: list[SecurityIssue] = Field(default_factory=list)
+    performance_findings: list[PerformanceIssue] = Field(default_factory=list)
+    best_practice_findings: list[BestPracticeIssue] = Field(default_factory=list)
     
     # Metrics
     files_changed: int
@@ -229,13 +229,14 @@ class CodeAnalysisResult(BaseModel):
     # Fail-closed reporting (P1-06). `incomplete_reasons` says what did not run, in
     # words safe to post publicly (no model output, no PR code).
     status: AnalysisStatus = AnalysisStatus.COMPLETE
-    incomplete_reasons: list[str] = []
+    incomplete_reasons: list[str] = Field(default_factory=list)
     diff_truncated: bool = False
     diff_chars_total: int | None = None
+    # Original diff characters in parts where at least one findings step succeeded (P2-10)
     diff_chars_reviewed_by_llm: int | None = None
-    key_concerns: list[str] = []
-    positive_aspects: list[str] = []
-    suggested_reviewers: list[str] = []
+    key_concerns: list[str] = Field(default_factory=list)
+    positive_aspects: list[str] = Field(default_factory=list)
+    suggested_reviewers: list[str] = Field(default_factory=list)
     
     # Metadata
     analyzed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -243,7 +244,12 @@ class CodeAnalysisResult(BaseModel):
     llm_provider: str | None = None
     llm_model: str | None = None
     # Configured model (with any fallbacks) per role, e.g. {"security": "..."} (P1-15)
-    llm_models_by_role: dict[str, str] = {}
+    llm_models_by_role: dict[str, str] = Field(default_factory=dict)
+    # Actual models, token counts and cost observed during this review
+    llm_answering_models: list[str] = Field(default_factory=list)
+    llm_input_tokens: int = 0
+    llm_output_tokens: int = 0
+    llm_total_cost_usd: float | None = None
 
     model_config = ConfigDict(json_schema_extra={
             "example": {

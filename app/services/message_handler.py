@@ -183,8 +183,8 @@ def _check_message_shape(message_id: Any, task_id: Any, context_id: Any, parts: 
 class MessageHandler:
     """Handles incoming A2A messages via message/send"""
     
-    def __init__(self):
-        self.analyzer = CodeAnalyzerService()
+    def __init__(self, analyzer: CodeAnalyzerService | None = None):
+        self.analyzer = analyzer if analyzer is not None else CodeAnalyzerService()
         self.formatter = SummaryFormatter()
         self._background_tasks: set[asyncio.Task] = set()
     
