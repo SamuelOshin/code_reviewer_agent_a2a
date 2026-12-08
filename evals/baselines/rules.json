@@ -2,7 +2,7 @@
   "schema_version": 2,
   "mode": "rules",
   "partial": null,
-  "created_at": "2026-11-25T21:10:51+00:00",
+  "created_at": "2026-12-08T23:09:43+00:00",
   "dataset": {
     "cases": 30,
     "fingerprint": "112765e7041fdf33"
@@ -22,40 +22,40 @@
     "overall": {
       "tp": 9,
       "matched_without_line": 0,
-      "fp": 5,
+      "fp": 1,
       "fn": 12,
       "duplicates": 0,
-      "fp_high": 4,
-      "precision": 0.6429,
-      "precision_excluding_duplicates": 0.6429,
+      "fp_high": 1,
+      "precision": 0.9,
+      "precision_excluding_duplicates": 0.9,
       "recall": 0.4286
     },
     "by_category": {
       "security": {
         "tp": 7,
         "matched_without_line": 0,
-        "fp": 2,
+        "fp": 0,
         "fn": 6,
         "duplicates": 0,
-        "fp_high": 2,
-        "precision": 0.7778,
-        "precision_excluding_duplicates": 0.7778,
+        "fp_high": 0,
+        "precision": 1.0,
+        "precision_excluding_duplicates": 1.0,
         "recall": 0.5385,
-        "clean_false_positive_rate": 0.1111,
-        "clean_high_false_positive_rate": 0.1111
+        "clean_false_positive_rate": 0.0,
+        "clean_high_false_positive_rate": 0.0
       },
       "performance": {
         "tp": 2,
         "matched_without_line": 0,
-        "fp": 3,
+        "fp": 1,
         "fn": 3,
         "duplicates": 0,
-        "fp_high": 2,
-        "precision": 0.4,
-        "precision_excluding_duplicates": 0.4,
+        "fp_high": 1,
+        "precision": 0.6667,
+        "precision_excluding_duplicates": 0.6667,
         "recall": 0.4,
-        "clean_false_positive_rate": 0.2222,
-        "clean_high_false_positive_rate": 0.1111
+        "clean_false_positive_rate": 0.0,
+        "clean_high_false_positive_rate": 0.0
       },
       "best_practice": {
         "tp": 0,
@@ -75,21 +75,21 @@
       "total": 9,
       "evaluated": 9,
       "not_evaluated": 0,
-      "flagged": 3,
-      "false_positive_rate": 0.3333,
+      "flagged": 0,
+      "false_positive_rate": 0.0,
       "high_evaluated": 9,
-      "high_flagged": 2,
-      "high_false_positive_rate": 0.2222
+      "high_flagged": 0,
+      "high_false_positive_rate": 0.0
     },
     "verdict": {
       "constrained": 18,
-      "ok": 13,
-      "accuracy": 0.7222
+      "ok": 14,
+      "accuracy": 0.7778
     },
     "cases": {
       "total": 30,
-      "passed": 15,
-      "passed_ignoring_duplicates": 15,
+      "passed": 18,
+      "passed_ignoring_duplicates": 18,
       "complete": 30,
       "incomplete": 0,
       "failed": 0,
@@ -98,7 +98,7 @@
     "by_type": {
       "clean": {
         "total": 9,
-        "passed": 6
+        "passed": 9
       },
       "bug": {
         "total": 18,
@@ -128,10 +128,10 @@
     "cost_is_lower_bound": false
   },
   "latency_seconds": {
-    "total": 0.115,
-    "mean": 0.004,
-    "median": 0.002,
-    "max": 0.062
+    "total": 0.496,
+    "mean": 0.017,
+    "median": 0.009,
+    "max": 0.18
   },
   "answering_models": [],
   "cases": [
@@ -144,39 +144,22 @@
       ],
       "status": "complete",
       "error": null,
-      "verdict": "reject",
-      "verdict_ok": false,
-      "risk_level": "critical",
-      "passed": false,
-      "passed_ignoring_duplicates": false,
+      "verdict": "approve",
+      "verdict_ok": true,
+      "risk_level": "minimal",
+      "passed": true,
+      "passed_ignoring_duplicates": true,
       "tp": 0,
-      "fp": 2,
+      "fp": 0,
       "fn": 0,
       "duplicates": 0,
       "matched": [],
       "missed": [],
-      "false_positives": [
-        {
-          "category": "security",
-          "file": "docs/contributing.md",
-          "line": 32,
-          "severity": "critical",
-          "title": "Potential Command Injection / Code Execution",
-          "duplicate": false
-        },
-        {
-          "category": "security",
-          "file": "docs/contributing.md",
-          "line": 34,
-          "severity": "critical",
-          "title": "Unsafe Deserialization",
-          "duplicate": false
-        }
-      ],
+      "false_positives": [],
       "incomplete_reasons": [],
       "diff_chars_total": 310,
       "diff_chars_reviewed_by_llm": 310,
-      "latency_seconds": 0.007,
+      "latency_seconds": 0.006,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -215,7 +198,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 438,
       "diff_chars_reviewed_by_llm": 438,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.036,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -257,7 +240,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 362,
       "diff_chars_reviewed_by_llm": 362,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.007,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -284,31 +267,22 @@
       ],
       "status": "complete",
       "error": null,
-      "verdict": "approve_with_suggestions",
+      "verdict": "approve",
       "verdict_ok": true,
-      "risk_level": "medium",
-      "passed": false,
-      "passed_ignoring_duplicates": false,
+      "risk_level": "minimal",
+      "passed": true,
+      "passed_ignoring_duplicates": true,
       "tp": 0,
-      "fp": 1,
+      "fp": 0,
       "fn": 0,
       "duplicates": 0,
       "matched": [],
       "missed": [],
-      "false_positives": [
-        {
-          "category": "performance",
-          "file": "mail/templates.py",
-          "line": 4,
-          "severity": "high",
-          "title": "Synchronous Call in Async Function",
-          "duplicate": false
-        }
-      ],
+      "false_positives": [],
       "incomplete_reasons": [],
       "diff_chars_total": 276,
       "diff_chars_reviewed_by_llm": 276,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.01,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -337,29 +311,20 @@
       "error": null,
       "verdict": "approve",
       "verdict_ok": true,
-      "risk_level": "low",
-      "passed": false,
-      "passed_ignoring_duplicates": false,
+      "risk_level": "minimal",
+      "passed": true,
+      "passed_ignoring_duplicates": true,
       "tp": 0,
-      "fp": 1,
+      "fp": 0,
       "fn": 0,
       "duplicates": 0,
       "matched": [],
       "missed": [],
-      "false_positives": [
-        {
-          "category": "performance",
-          "file": "shop/states.py",
-          "line": 3,
-          "severity": "medium",
-          "title": "Inefficient List Operations",
-          "duplicate": false
-        }
-      ],
+      "false_positives": [],
       "incomplete_reasons": [],
       "diff_chars_total": 252,
       "diff_chars_reviewed_by_llm": 252,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.006,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -401,7 +366,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 216,
       "diff_chars_reviewed_by_llm": 216,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.004,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -443,7 +408,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 433,
       "diff_chars_reviewed_by_llm": 433,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.01,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -482,7 +447,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 298,
       "diff_chars_reviewed_by_llm": 298,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.006,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -521,7 +486,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 343,
       "diff_chars_reviewed_by_llm": 343,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.005,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -562,7 +527,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 418,
       "diff_chars_reviewed_by_llm": 418,
-      "latency_seconds": 0.003,
+      "latency_seconds": 0.008,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -603,7 +568,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 539,
       "diff_chars_reviewed_by_llm": 539,
-      "latency_seconds": 0.003,
+      "latency_seconds": 0.014,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -653,7 +618,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 854,
       "diff_chars_reviewed_by_llm": 854,
-      "latency_seconds": 0.004,
+      "latency_seconds": 0.013,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -697,7 +662,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 399,
       "diff_chars_reviewed_by_llm": 399,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.01,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -741,7 +706,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 437,
       "diff_chars_reviewed_by_llm": 437,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.009,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -782,7 +747,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 793,
       "diff_chars_reviewed_by_llm": 793,
-      "latency_seconds": 0.003,
+      "latency_seconds": 0.012,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -823,7 +788,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 452,
       "diff_chars_reviewed_by_llm": 452,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.007,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -872,7 +837,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 334,
       "diff_chars_reviewed_by_llm": 334,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.005,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -913,7 +878,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 417,
       "diff_chars_reviewed_by_llm": 417,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.006,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -962,7 +927,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 393,
       "diff_chars_reviewed_by_llm": 393,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.005,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1005,7 +970,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 9627,
       "diff_chars_reviewed_by_llm": 9627,
-      "latency_seconds": 0.062,
+      "latency_seconds": 0.18,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1046,7 +1011,7 @@
           "file": "notify/delivery.py",
           "line": 10,
           "severity": "high",
-          "title": "Blocking I/O Operation"
+          "title": "Synchronous Call in Async Function"
         }
       ],
       "missed": [],
@@ -1054,7 +1019,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 434,
       "diff_chars_reviewed_by_llm": 434,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.009,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1103,7 +1068,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 312,
       "diff_chars_reviewed_by_llm": 312,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.006,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1152,7 +1117,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 337,
       "diff_chars_reviewed_by_llm": 337,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.009,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1193,7 +1158,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 280,
       "diff_chars_reviewed_by_llm": 280,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.011,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1242,7 +1207,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 382,
       "diff_chars_reviewed_by_llm": 382,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.012,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1291,7 +1256,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 384,
       "diff_chars_reviewed_by_llm": 384,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.024,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1332,7 +1297,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 364,
       "diff_chars_reviewed_by_llm": 364,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.029,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1381,7 +1346,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 316,
       "diff_chars_reviewed_by_llm": 316,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.014,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1430,7 +1395,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 283,
       "diff_chars_reviewed_by_llm": 283,
-      "latency_seconds": 0.001,
+      "latency_seconds": 0.013,
       "usage": {
         "calls": 0,
         "failed_calls": 0,
@@ -1471,7 +1436,7 @@
       "incomplete_reasons": [],
       "diff_chars_total": 503,
       "diff_chars_reviewed_by_llm": 503,
-      "latency_seconds": 0.002,
+      "latency_seconds": 0.01,
       "usage": {
         "calls": 0,
         "failed_calls": 0,

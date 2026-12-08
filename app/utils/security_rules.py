@@ -10,6 +10,7 @@ import logging
 import re
 
 from app.models.analysis import SecurityIssue, Severity
+from app.utils.rule_filters import should_skip_rule_checks
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,8 @@ class SecurityChecker:
         
         for file_change in file_changes:
             filename = file_change.get('filename', 'unknown')
+            if should_skip_rule_checks(filename):
+                continue
             additions = file_change.get('additions', [])
             
             for addition in additions:
@@ -218,6 +221,9 @@ class SecurityChecker:
         Returns:
             List of SecurityIssue findings
         """
+        if should_skip_rule_checks(filename):
+            return []
+
         findings = []
         lines = content.split('\n')
         
