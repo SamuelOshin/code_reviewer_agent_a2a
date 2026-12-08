@@ -323,7 +323,7 @@ Keep this honest. It records what has actually been proven.
 | Ruff | Passing | `ruff check .` is clean with the rules in `pyproject.toml`. `ruff format` is not enforced yet (`P2-09`) |
 | mypy | 88 errors | 88 on `fix/code-analyzer-review` on 2026-12-08 (`mypy app`; 0 errors in `code_analyzer.py`, `llm_service.py`, `github_mcp.py`, `models/analysis.py`, `webhooks.py`). Lenient config in `pyproject.toml`, not in CI (`P2-09`) |
 | Bandit | **Not run** | Never installed successfully |
-| `pip-audit` | Done 2026-11-12 | Full audit of every locked package, dev included: no known vulnerabilities. `F-15` is resolved by the dependency refresh |
+| `pip-audit` | Done 2026-12-08 | Full audit of every locked package, dev included: no known vulnerabilities (`filelock` bumped `4.2.10` -> `4.3.3`). `F-15` is resolved by the dependency refresh |
 | Secret scan | Partial | Pattern scan of history found one JWT, which expired 2025-11-02. Use a dedicated scanner in CI |
 | Telex and Render reachability | **Inconclusive** | Hosts did not resolve from the agent's environment, which may be a network limit |
 | Findings | Static only | Treat "Read" findings as strong, but confirm each with a test when fixing it |
