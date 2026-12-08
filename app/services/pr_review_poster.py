@@ -15,6 +15,7 @@ from app.models.analysis import (
 from app.services.code_analyzer import SEVERITY_RANK, CodeAnalyzerService
 from app.utils.diff_parser import FileDiff
 from app.utils.formatters import SummaryFormatter
+from app.utils.markdown import format_cwe_reference, sanitize_markdown
 
 MAX_INLINE_COMMENT_CHARS = 12_000
 MAX_REVIEW_BODY_CHARS = 60_000
@@ -230,29 +231,33 @@ def _collect_findings(analysis: CodeAnalysisResult) -> list[_UnifiedFinding]:
 
 def _format_inline_finding(finding: _UnifiedFinding) -> str:
     emoji = SummaryFormatter.SEVERITY_EMOJI.get(finding.severity, "•")
+    title = sanitize_markdown(finding.title, single_line=True)
+    description = sanitize_markdown(finding.description)
+    recommendation = sanitize_markdown(finding.recommendation)
     lines = [
-        f"{emoji} **{finding.severity.value.upper()} · {finding.category}: {finding.title}**",
+        f"{emoji} **{finding.severity.value.upper()} · {finding.category}: {title}**",
         "",
-        finding.description,
+        description,
     ]
     if finding.estimated_impact:
-        lines.append(f"- Impact: {finding.estimated_impact}")
+        lines.append(f"- Impact: {sanitize_markdown(finding.estimated_impact, single_line=True)}")
     if finding.cwe_id:
-        cwe_num = finding.cwe_id.replace("CWE-", "")
-        lines.append(
-            f"- Reference: [{finding.cwe_id}](https://cwe.mitre.org/data/definitions/{cwe_num}.html)"
-        )
-    lines.append(f"- Recommendation: {finding.recommendation}")
+        lines.append(f"- Reference: {format_cwe_reference(finding.cwe_id)}")
+    lines.append(f"- Recommendation: {recommendation}")
     return "\n".join(lines)
 
 
 def _format_body_finding(finding: _UnifiedFinding) -> str:
     emoji = SummaryFormatter.SEVERITY_EMOJI.get(finding.severity, "•")
-    loc = f"{finding.file}:{finding.line_number}" if finding.line_number else finding.file
+    safe_file = sanitize_markdown(finding.file, single_line=True).replace("`", "'")
+    loc = f"{safe_file}:{finding.line_number}" if finding.line_number else safe_file
+    title = sanitize_markdown(finding.title, single_line=True)
+    description = sanitize_markdown(finding.description)
+    recommendation = sanitize_markdown(finding.recommendation)
     lines = [
-        f"- {emoji} **[{finding.severity.value.upper()}] {finding.category}: {finding.title}** (`{loc}`)",
-        f"  - {finding.description}",
-        f"  - Recommendation: {finding.recommendation}",
+        f"- {emoji} **[{finding.severity.value.upper()}] {finding.category}: {title}** (`{loc}`)",
+        f"  - {description}",
+        f"  - Recommendation: {recommendation}",
     ]
     return "\n".join(lines)
 
@@ -291,11 +296,11 @@ def _build_body_header(
             "A human must review this PR."
         )
         for reason in analysis.incomplete_reasons:
-            lines.append(f"> - {reason}")
+            lines.append(f"> - {sanitize_markdown(reason, single_line=True)}")
         lines.append("")
 
     if analysis.executive_summary:
-        lines.append(analysis.executive_summary)
+        lines.append(sanitize_markdown(analysis.executive_summary))
         lines.append("")
 
     total_findings = (
@@ -444,5 +449,6 @@ __all__ = [
     "MAX_REVIEW_BODY_CHARS",
     "PreparedGitHubReview",
     "build_github_review",
+    "sanitize_markdown",
     "select_review_event",
 ]

@@ -376,8 +376,10 @@ class CodeAnalyzerService:
                             + executive_summary
                         )
 
-            # Step 7 & 10: Calculate risk level and approval from grounded findings when PR files
-            # are known, so hallucinated files cannot force REJECT on a clean PR.
+            # Step 7 & 10: Calculate risk level and approval strictly from validated, grounded
+            # findings and AnalysisStatus (P2-06). Free-text `executive_summary` and raw PR
+            # metadata are never consulted for verdicts, so prompt injection in summary prose
+            # cannot flip an approval decision, and hallucinated files cannot force REJECT.
             if files:
                 grounded_security = [
                     i for i in all_security_issues

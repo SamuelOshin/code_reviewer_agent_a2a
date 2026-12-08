@@ -26,6 +26,7 @@ from app.llm import (
     ModelSpec,
     Role,
     build_client,
+    read_only_tool,
 )
 from app.llm.factory import role_chain
 
@@ -250,6 +251,7 @@ class TestAdapterContract:
     async def test_tool_calling(self, provider):
         calls = []
 
+        @read_only_tool
         def read_file(path: str) -> str:
             """Read a file from the repository."""
             calls.append(path)
