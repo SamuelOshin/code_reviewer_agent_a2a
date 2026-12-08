@@ -29,7 +29,8 @@ configuration, not code.
 | Fail-closed results (see below) | `tests/test_fail_closed.py` |
 | JSON-RPC 2.0 at `/rpc` with `SendMessage` (A2A v1.0), `message/send` (A2A v0.3 compatibility), `analyze_pr`, `introspect`, batch support | `app/main.py`, `app/routes/jsonrpc.py`, `tests/test_jsonrpc.py` |
 | `POST /a2a/tasks`: A2A v1.0 `SendMessage`, A2A v0.3 `message/send`, or `{"message": "<text containing a PR URL>"}` | `app/routes/a2a_tasks.py`, `app/models/a2a.py`, `tests/test_a2a_protocol.py`, `tests/test_p202_a2a_sdk.py` |
-| GitHub webhook: HMAC-verified `pull_request` events (opened, synchronize, reopened) get one summary comment on the PR, capped at 60,000 characters | `app/routes/webhooks.py`, `tests/test_webhooks.py` |
+| GitHub webhook: HMAC-verified `pull_request` events (opened, synchronize, reopened) get one summary comment on the PR (capped at 60,000 characters), or a line-anchored inline PR review when `GITHUB_WEBHOOK_INLINE_COMMENTS=true` | `app/routes/webhooks.py`, `tests/test_webhooks.py` |
+| Inline PR review & GitHub Action: line-anchored PR review comments (`DiffLineIndex`), body fallback for unplaced/capped findings, CLI runner (`python -m app.cli.review_pr`), composite `action.yml`, and `.github/workflows/pr-review.yml` | `app/services/pr_review_poster.py`, `app/cli/review_pr.py`, `action.yml`, `tests/test_p203_inline_review.py` |
 | Optional push of the result to a caller-supplied URL (allowlisted, https, public addresses only) | `app/core/push_url.py`, `tests/test_security_p107.py` |
 | Safe errors: clients get a generic message plus an error id; raw model output is never logged. Logs and raised errors carry only the exception type (or the HTTP status for GitHub errors) and an error id, never exception text or tracebacks | `app/core/errors.py`, `tests/test_safe_logging.py`, `tests/test_safe_logging_p117.py` |
 
@@ -98,8 +99,11 @@ All settings are environment variables (or `.env`). [`.env.example`](.env.exampl
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `GITHUB_TOKEN` | yes | Token used to read PRs and post comments |
+| `GITHUB_TOKEN` | yes | Token used to read PRs and post comments/reviews |
 | `GITHUB_WEBHOOK_SECRET` | yes | HMAC secret for `/webhooks/github`. At least 32 characters; startup fails if shorter, empty or still the `.env.example` placeholder |
+| `GITHUB_REVIEW_EVENT_MODE` | no | Inline PR review event mode: `comment` (default, safe for Actions/self-PRs) or `verdict` (`APPROVE` / `REQUEST_CHANGES`; incomplete/failed reviews never approve) |
+| `GITHUB_REVIEW_MAX_INLINE_COMMENTS` | no | Maximum inline review threads posted per PR review (0-100, default 30); excess or unplaced findings go in the review body |
+| `GITHUB_WEBHOOK_INLINE_COMMENTS` | no | Set to `true` to post inline PR review comments from `/webhooks/github` instead of one summary comment (default `false`) |
 | `API_KEY` | yes | Bearer key for `/rpc` and `/a2a/*`. At least 32 characters; startup fails if shorter or still the placeholder |
 | `LLM_MODEL` | yes in practice | `<provider>:<model-id>`; providers `google`, `openai`, `anthropic`, `openai-compatible`. A value without a provider prefix is rejected with an explanatory error |
 | `LLM_MODEL_SECURITY`, `_PERFORMANCE`, `_BEST_PRACTICES`, `_SUMMARY` | no | Per-role model; empty uses `LLM_MODEL` |
@@ -231,6 +235,16 @@ including a failed or incomplete result, the delivery stays claimed for up to an
 review that failed because the model was unavailable cannot be redelivered in that time.
 Push a new commit or restart the service to retry.
 
+### GitHub Action & CLI inline reviews
+
+Run PRRover in GitHub Actions with `action.yml` (and the example workflow `.github/workflows/pr-review.yml`) or locally via the CLI:
+
+```bash
+uv run python -m app.cli.review_pr --pr-url https://github.com/OWNER/REPO/pull/1 --dry-run
+```
+
+Findings on lines present in the PR diff hunks are anchored as inline review comments (multiple findings on the same line are coalesced into one thread). Findings without a diff-hunk anchor or beyond `GITHUB_REVIEW_MAX_INLINE_COMMENTS` are placed in the review body. If GitHub rejects `APPROVE`/`REQUEST_CHANGES` (403/422) or inline line positions (422), `GitHubMCPService.post_pr_review` falls back to a `COMMENT` review and a body-only review containing all findings so nothing is dropped.
+
 ## Security notes
 
 - `/rpc` and `/a2a/*` use a constant-time Bearer check (`app/core/auth.py`).
@@ -344,6 +358,7 @@ CI (`.github/workflows/ci.yml`) runs ruff, pytest with coverage and `pip-audit`.
 
 ```
 app/
+  cli/        CLI runner for GitHub Actions and local PR inline reviews
   core/       settings, auth, push URL guard, safe errors, logging
   llm/        provider-agnostic model layer (the only place provider SDKs are used)
   models/     JSON-RPC, A2A, GitHub and analysis models
@@ -359,14 +374,14 @@ tests/
 
 Not built yet; see the [tracker](docs/PROJECT_TRACKER.md):
 
-- Inline PR review comments (planned, `P2-03`); today the webhook posts one summary comment.
 - Prompt-injection defences (`P2-06`).
 - Published LLM precision and recall and evals in CI (`P3-02`), an MCP server, tracing
   and cost metrics, persisted runs and model routing (Phase 3).
-- Not tested yet: the GitHub webhook path against real GitHub, and the push-notification
-  path against a real receiver. Real reviews via `/rpc` ran on two providers (Google,
-  and OpenRouter through the `openai-compatible` adapter) on 2026-11-15. They have not
-  been repeated since the structured-output (`P2-01`) and chunking (`P2-07`) changes.
+- Not tested yet: live GitHub PR inline review posting (`P2-03`), the GitHub webhook
+  path against real GitHub, and the push-notification path against a real receiver.
+  Real reviews via `/rpc` ran on two providers (Google, and OpenRouter through the
+  `openai-compatible` adapter) on 2026-11-15. They have not been repeated since the
+  structured-output (`P2-01`) and chunking (`P2-07`) changes.
 
 ## License
 
