@@ -35,6 +35,7 @@ from app.models.analysis import (
     SecurityIssue,
     SecurityReport,
     Severity,
+    VerificationReport,
 )
 from app.models.github import GitHubUser, PullRequest, PullRequestDiff, PullRequestFile
 from app.services.code_analyzer import CodeAnalyzerService
@@ -89,6 +90,8 @@ def _recording_llm_client(
             report = PerformanceReport(findings=list(performance or []))
         elif output_type is BestPracticesReport:
             report = BestPracticesReport(findings=list(best_practices or []))
+        elif output_type is VerificationReport:
+            report = VerificationReport(decisions=[])
         else:
             raise AssertionError(f"Unexpected output_type: {output_type}")
         return LLMResult(output=report, usage=_usage(), model="test:model")
@@ -288,6 +291,7 @@ class TestPromptIsolation:
         await service.analyze_performance("diff", [])
         await service.analyze_best_practices("diff", [])
         await service.generate_summary("t", "a", "d", [], [], [], 1, 0, 1)
+        await service.verify_findings([{"finding_id": "S1", "title": "x"}], "diff")
 
         for role in Role:
             _, instructions = recorded[role][0]

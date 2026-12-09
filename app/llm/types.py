@@ -24,6 +24,7 @@ class Role(StrEnum):
     PERFORMANCE = "performance"
     BEST_PRACTICES = "best_practices"
     SUMMARY = "summary"
+    VERIFIER = "verifier"
 
 
 @dataclass(frozen=True)

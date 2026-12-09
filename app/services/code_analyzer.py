@@ -42,6 +42,7 @@ from app.services.llm_service import (
     PartialFindingsError,
     capture_llm_telemetry,
 )
+from app.services.review_tools import PRToolContext, build_read_only_tools
 from app.utils.diff_chunker import chunk_diff
 from app.utils.diff_parser import DiffParser, FileDiff
 from app.utils.performance_rules import PerformanceChecker
@@ -174,6 +175,46 @@ class _LLMStep(Generic[IssueT]):
         return self.findings, True, False
 
 
+class _LazyGitHubFileReader:
+    """Open a GitHub session only if a read-only tool requests repository file content."""
+
+    def __init__(
+        self,
+        factory: Callable[[], GitHubMCPService],
+        owner: str,
+        repo: str,
+        ref: str | None,
+    ) -> None:
+        self._factory = factory
+        self._owner = owner
+        self._repo = repo
+        self._ref = ref
+        self._service: GitHubMCPService | None = None
+        self._lock = asyncio.Lock()
+
+    async def read_file(self, path: str) -> str:
+        if (
+            not self._owner
+            or not self._repo
+            or f"{self._owner}/{self._repo}" == "unknown/unknown"
+        ):
+            raise GitHubMCPError("Repository owner/name unavailable for file read")
+        async with self._lock:
+            if self._service is None:
+                service = self._factory()
+                await service.__aenter__()
+                self._service = service
+        return await self._service.get_file_content(
+            self._owner, self._repo, path, ref=self._ref
+        )
+
+    async def close(self) -> None:
+        if self._service is not None:
+            service = self._service
+            self._service = None
+            await service.__aexit__(None, None, None)
+
+
 class CodeAnalyzerService:
     """Main code analysis orchestration service"""
 
@@ -247,195 +288,269 @@ class CodeAnalyzerService:
             if patchless_files:
                 incomplete_reasons.append(self._format_patchless_reason(patchless_files))
 
+            raw_sha = pr_data.head.get("sha") if isinstance(pr_data.head, dict) else None
+            head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+            repository = self._extract_repository(pr_data.html_url, pr_url)
+            repo_owner, repo_sep, repo_name = repository.partition("/")
+            llm_findings_dropped = 0
+
             # Step 5: Run LLM-powered analysis (concurrent per chunk). A failed step
             # keeps the rule findings and marks the review incomplete (P1-06, F-03).
             all_patchless = bool(patchless_files) and not diff_content.strip()
+            lazy_reader: _LazyGitHubFileReader | None = None
             with capture_llm_telemetry() as telemetry:
-                if all_patchless:
-                    diff_chars_total = 0
-                    reviewed = 0
-                    diff_truncated = True
-                    llm_security_issues: list[SecurityIssue] = []
-                    llm_performance_issues: list[PerformanceIssue] = []
-                    llm_best_practice_issues: list[BestPracticeIssue] = []
-                    steps_ran = False
-                    all_steps_rate_limited = False
-                    all_security_issues = list(rule_security_issues)
-                    all_performance_issues = list(rule_performance_issues)
-                    all_best_practice_issues: list[BestPracticeIssue] = []
-                    executive_summary = (
-                        f"No textual diff was available to review; {len(patchless_files)} "
-                        f"changed file(s) had no patch from GitHub."
-                    )
-                else:
-                    # P2-07 / P2-14: the LLM reviews the prioritized diff in chunks of
-                    # LLM_MAX_DIFF_CHARS, up to LLM_MAX_DIFF_CHUNKS; anything past the cap
-                    # is reported, never dropped quietly
-                    chunked = chunk_diff(
-                        diff_content,
-                        settings.LLM_MAX_DIFF_CHARS,
-                        settings.LLM_MAX_DIFF_CHUNKS,
-                        prioritize_files=True,
-                    )
-                    diff_chars_total = chunked.chars_total
-                    if len(chunked.chunks) > 1:
-                        logger.info(
-                            f"Diff split into {len(chunked.chunks)} parts for the LLM "
-                            f"({chunked.chars_reviewed:,} of {chunked.chars_total:,} characters)"
+                try:
+                    if all_patchless:
+                        diff_chars_total = 0
+                        reviewed = 0
+                        diff_truncated = True
+                        llm_security_issues: list[SecurityIssue] = []
+                        llm_performance_issues: list[PerformanceIssue] = []
+                        llm_best_practice_issues: list[BestPracticeIssue] = []
+                        steps_ran = False
+                        all_steps_rate_limited = False
+                        all_security_issues = list(rule_security_issues)
+                        all_performance_issues = list(rule_performance_issues)
+                        all_best_practice_issues: list[BestPracticeIssue] = []
+                        executive_summary = (
+                            f"No textual diff was available to review; {len(patchless_files)} "
+                            f"changed file(s) had no patch from GitHub."
                         )
-
-                    # Run diff chunks in bounded batches of LLM_CHUNK_CONCURRENCY while
-                    # running the three independent findings steps concurrently per chunk.
-                    steps: list[_LLMStep[Any]] = [
-                        _LLMStep("Security analysis", lambda c: self.llm_service.analyze_security(c, files)),
-                        _LLMStep("Performance analysis", lambda c: self.llm_service.analyze_performance(c, files)),
-                        _LLMStep("Best practices analysis", lambda c: self.llm_service.analyze_best_practices(c, files)),
-                    ]
-                    deadline = _clock() + settings.LLM_REVIEW_BUDGET_SECONDS
-                    parts_sent = 0
-                    # Parts at least one step succeeded on; only these count as coverage (P2-07)
-                    reviewed_parts: set[int] = set()
-                    out_of_time = False
-                    all_rate_limited = False
-                    concurrency = max(1, settings.LLM_CHUNK_CONCURRENCY)
-                    chunk_sem = asyncio.Semaphore(concurrency)
-
-                    async def _run_chunk(chunk_text: str) -> list[_StepChunkOutcome[Any]]:
-                        async with chunk_sem:
-                            return list(
-                                await asyncio.gather(*(step.run_chunk(chunk_text) for step in steps))
+                    else:
+                        tool_ctx: PRToolContext | None = None
+                        if settings.LLM_ENABLE_CODE_TOOLS:
+                            factory = (
+                                getattr(self, "_github_service_factory", None) or GitHubMCPService
+                            )
+                            lazy_reader = _LazyGitHubFileReader(
+                                factory,
+                                repo_owner if repo_sep else "",
+                                repo_name if repo_sep else "",
+                                head_sha,
+                            )
+                            tool_ctx = PRToolContext(
+                                files=files,
+                                raw_diff=diff_content,
+                                read_file_fn=lazy_reader.read_file,
+                                max_calls=settings.LLM_MAX_TOOL_CALLS,
                             )
 
-                    for batch_start in range(0, len(chunked.chunks), concurrency):
-                        if all(step.rate_limited for step in steps):
-                            all_rate_limited = True  # every step has stopped
-                            break
-                        # The first batch always runs; later ones only while the budget lasts
-                        if batch_start and _clock() >= deadline:
-                            out_of_time = True
-                            break
-                        batch = list(
-                            enumerate(
-                                chunked.chunks[batch_start : batch_start + concurrency],
-                                start=batch_start,
+                        # P2-07 / P2-14: the LLM reviews the prioritized diff in chunks of
+                        # LLM_MAX_DIFF_CHARS, up to LLM_MAX_DIFF_CHUNKS; anything past the cap
+                        # is reported, never dropped quietly
+                        chunked = chunk_diff(
+                            diff_content,
+                            settings.LLM_MAX_DIFF_CHARS,
+                            settings.LLM_MAX_DIFF_CHUNKS,
+                            prioritize_files=True,
+                        )
+                        diff_chars_total = chunked.chars_total
+                        if len(chunked.chunks) > 1:
+                            logger.info(
+                                f"Diff split into {len(chunked.chunks)} parts for the LLM "
+                                f"({chunked.chars_reviewed:,} of {chunked.chars_total:,} characters)"
                             )
-                        )
-                        batch_outcomes = await asyncio.gather(
-                            *(_run_chunk(chunk_text) for _, chunk_text in batch)
-                        )
-                        for (index, _), chunk_outcomes in zip(batch, batch_outcomes, strict=True):
-                            parts_sent += 1
-                            for step, outcome in zip(steps, chunk_outcomes, strict=True):
-                                step.record(outcome)
-                            if any(outcome.succeeded for outcome in chunk_outcomes):
-                                reviewed_parts.add(index)
-                    reviewed = sum(chunked.chunk_chars[i] for i in reviewed_parts)
-                    diff_truncated = reviewed < chunked.chars_total
-                    # With no limit hit and no part reviewed, each step's own "failed" reason
-                    # already says nothing ran, so there is no coverage to state
-                    limit_hit = chunked.capped or out_of_time or all_rate_limited
-                    if diff_truncated and (limit_hit or reviewed_parts):
-                        # One statement of coverage, from what actually ran (P2-07)
-                        limits = []
-                        if chunked.capped:
-                            limits.append("the LLM_MAX_DIFF_CHUNKS limit")
-                        if all_rate_limited:
-                            limits.append("the model being rate-limited")
-                        if out_of_time:
-                            limits.append("the review time limit (LLM_REVIEW_BUDGET_SECONDS)")
-                            logger.warning(
-                                f"LLM review time budget ran out after {parts_sent} of "
-                                f"{len(chunked.chunks)} diff parts"
-                            )
-                        causes = [f"stopped by {' and '.join(limits)}"] if limits else []
-                        failed_parts = parts_sent - len(reviewed_parts)
-                        if failed_parts:
-                            causes.append(f"no step succeeded on {failed_parts} part(s)")
-                        not_fully = chunked.files_total - chunked.files_fully_reviewed(reviewed_parts)
-                        incomplete_reasons.append(
-                            f"The diff is {chunked.chars_total:,} characters in "
-                            f"{chunked.files_total} file(s); the LLM reviewed {reviewed:,} of them "
-                            f"({len(reviewed_parts)} of {chunked.chunks_needed} diff parts, "
-                            f"{'; '.join(causes)}), and {not_fully} file(s) were not fully "
-                            f"reviewed by the LLM. Rule-based checks covered the whole diff."
-                        )
-                    (
-                        (llm_security_issues, security_ran, security_limited),
-                        (llm_performance_issues, performance_ran, performance_limited),
-                        (llm_best_practice_issues, best_practices_ran, best_practices_limited),
-                    ) = (step.finish(parts_sent, incomplete_reasons) for step in steps)
 
-                    llm_security_issues = self._prepare_llm_findings(
-                        "Security analysis", llm_security_issues, known_files, incomplete_reasons
-                    )
-                    llm_performance_issues = self._prepare_llm_findings(
-                        "Performance analysis", llm_performance_issues, known_files, incomplete_reasons
-                    )
-                    llm_best_practice_issues = self._prepare_llm_findings(
-                        "Best practices analysis",
-                        llm_best_practice_issues,
-                        known_files,
-                        incomplete_reasons,
-                    )
-
-                    logger.info(
-                        f"LLM analysis: {len(llm_security_issues)} security, "
-                        f"{len(llm_performance_issues)} performance, "
-                        f"{len(llm_best_practice_issues)} best practice issues"
-                    )
-
-                    # Step 6: Merge and deduplicate findings
-                    all_security_issues = self._merge_security_issues(
-                        rule_security_issues, llm_security_issues, known_files=known_files
-                    )
-                    all_performance_issues = self._merge_performance_issues(
-                        rule_performance_issues, llm_performance_issues, known_files=known_files
-                    )
-                    all_best_practice_issues = self._merge_best_practice_issues(
-                        llm_best_practice_issues, known_files=known_files
-                    )
-
-                    # P1-22: whether every findings step failed because the model was
-                    # rate-limited. Decided from the steps alone, whatever the summary step does.
-                    steps_ran = security_ran or performance_ran or best_practices_ran
-                    step_rate_limited = (
-                        security_limited,
-                        performance_limited,
-                        best_practices_limited,
-                    )
-                    all_steps_rate_limited = not steps_ran and all(step_rate_limited)
-
-                    # Step 8: Generate executive summary. A provider failure here loses only
-                    # the prose, so fall back to a plain summary and mark the review incomplete.
-                    try:
-                        executive_summary = await self.llm_service.generate_summary(
-                            pr_title=pr_data.title,
-                            pr_author=pr_data.user.login if pr_data.user else "unknown",
-                            pr_description=pr_data.body or "",
-                            security_issues=all_security_issues,
-                            performance_issues=all_performance_issues,
-                            best_practice_issues=all_best_practice_issues,
-                            total_additions=pr_data.additions,
-                            total_deletions=pr_data.deletions,
-                            changed_files=pr_data.changed_files,
-                        )
-                    except LLMError as e:
-                        logger.error(f"Summary generation failed, using fallback: {type(e).__name__}")
-                        if isinstance(e, LLMRateLimitError):
-                            incomplete_reasons.append(f"Summary generation failed: {RATE_LIMITED_TEXT}")
+                        # Run diff chunks in bounded batches of LLM_CHUNK_CONCURRENCY while
+                        # running the three independent findings steps concurrently per chunk.
+                        if tool_ctx is None:
+                            steps: list[_LLMStep[Any]] = [
+                                _LLMStep("Security analysis", lambda c: self.llm_service.analyze_security(c, files)),
+                                _LLMStep("Performance analysis", lambda c: self.llm_service.analyze_performance(c, files)),
+                                _LLMStep("Best practices analysis", lambda c: self.llm_service.analyze_best_practices(c, files)),
+                            ]
                         else:
-                            incomplete_reasons.append(f"Summary generation failed ({type(e).__name__}).")
-                        executive_summary = (
-                            f"Automated summary unavailable. Found {len(all_security_issues)} security, "
-                            f"{len(all_performance_issues)} performance and "
-                            f"{len(all_best_practice_issues)} best practice issue(s)."
+                            active_ctx = tool_ctx
+                            steps = [
+                                _LLMStep(
+                                    "Security analysis",
+                                    lambda c: self.llm_service.analyze_security(
+                                        c, files, tools=build_read_only_tools(active_ctx)
+                                    ),
+                                ),
+                                _LLMStep(
+                                    "Performance analysis",
+                                    lambda c: self.llm_service.analyze_performance(
+                                        c, files, tools=build_read_only_tools(active_ctx)
+                                    ),
+                                ),
+                                _LLMStep(
+                                    "Best practices analysis",
+                                    lambda c: self.llm_service.analyze_best_practices(
+                                        c, files, tools=build_read_only_tools(active_ctx)
+                                    ),
+                                ),
+                            ]
+                        deadline = _clock() + settings.LLM_REVIEW_BUDGET_SECONDS
+                        parts_sent = 0
+                        # Parts at least one step succeeded on; only these count as coverage (P2-07)
+                        reviewed_parts: set[int] = set()
+                        out_of_time = False
+                        all_rate_limited = False
+                        concurrency = max(1, settings.LLM_CHUNK_CONCURRENCY)
+                        chunk_sem = asyncio.Semaphore(concurrency)
+
+                        async def _run_chunk(chunk_text: str) -> list[_StepChunkOutcome[Any]]:
+                            async with chunk_sem:
+                                return list(
+                                    await asyncio.gather(*(step.run_chunk(chunk_text) for step in steps))
+                                )
+
+                        for batch_start in range(0, len(chunked.chunks), concurrency):
+                            if all(step.rate_limited for step in steps):
+                                all_rate_limited = True  # every step has stopped
+                                break
+                            # The first batch always runs; later ones only while the budget lasts
+                            if batch_start and _clock() >= deadline:
+                                out_of_time = True
+                                break
+                            batch = list(
+                                enumerate(
+                                    chunked.chunks[batch_start : batch_start + concurrency],
+                                    start=batch_start,
+                                )
+                            )
+                            batch_outcomes = await asyncio.gather(
+                                *(_run_chunk(chunk_text) for _, chunk_text in batch)
+                            )
+                            for (index, _), chunk_outcomes in zip(batch, batch_outcomes, strict=True):
+                                parts_sent += 1
+                                for step, outcome in zip(steps, chunk_outcomes, strict=True):
+                                    step.record(outcome)
+                                if any(outcome.succeeded for outcome in chunk_outcomes):
+                                    reviewed_parts.add(index)
+                        reviewed = sum(chunked.chunk_chars[i] for i in reviewed_parts)
+                        diff_truncated = reviewed < chunked.chars_total
+                        # With no limit hit and no part reviewed, each step's own "failed" reason
+                        # already says nothing ran, so there is no coverage to state
+                        limit_hit = chunked.capped or out_of_time or all_rate_limited
+                        if diff_truncated and (limit_hit or reviewed_parts):
+                            # One statement of coverage, from what actually ran (P2-07)
+                            limits = []
+                            if chunked.capped:
+                                limits.append("the LLM_MAX_DIFF_CHUNKS limit")
+                            if all_rate_limited:
+                                limits.append("the model being rate-limited")
+                            if out_of_time:
+                                limits.append("the review time limit (LLM_REVIEW_BUDGET_SECONDS)")
+                                logger.warning(
+                                    f"LLM review time budget ran out after {parts_sent} of "
+                                    f"{len(chunked.chunks)} diff parts"
+                                )
+                            causes = [f"stopped by {' and '.join(limits)}"] if limits else []
+                            failed_parts = parts_sent - len(reviewed_parts)
+                            if failed_parts:
+                                causes.append(f"no step succeeded on {failed_parts} part(s)")
+                            not_fully = chunked.files_total - chunked.files_fully_reviewed(reviewed_parts)
+                            incomplete_reasons.append(
+                                f"The diff is {chunked.chars_total:,} characters in "
+                                f"{chunked.files_total} file(s); the LLM reviewed {reviewed:,} of them "
+                                f"({len(reviewed_parts)} of {chunked.chunks_needed} diff parts, "
+                                f"{'; '.join(causes)}), and {not_fully} file(s) were not fully "
+                                f"reviewed by the LLM. Rule-based checks covered the whole diff."
+                            )
+                        (
+                            (llm_security_issues, security_ran, security_limited),
+                            (llm_performance_issues, performance_ran, performance_limited),
+                            (llm_best_practice_issues, best_practices_ran, best_practices_limited),
+                        ) = (step.finish(parts_sent, incomplete_reasons) for step in steps)
+
+                        llm_security_issues = self._prepare_llm_findings(
+                            "Security analysis", llm_security_issues, known_files, incomplete_reasons
                         )
-                    if all_steps_rate_limited:
-                        # Lead with the cause, also when the summary call itself succeeded
-                        executive_summary = (
-                            f"The model was rate-limited, so no analysis step ran; {RETRY_LATER_TEXT} "
-                            + executive_summary
+                        llm_performance_issues = self._prepare_llm_findings(
+                            "Performance analysis", llm_performance_issues, known_files, incomplete_reasons
                         )
+                        llm_best_practice_issues = self._prepare_llm_findings(
+                            "Best practices analysis",
+                            llm_best_practice_issues,
+                            known_files,
+                            incomplete_reasons,
+                        )
+
+                        if settings.LLM_ENABLE_VERIFIER and (
+                            llm_security_issues or llm_performance_issues or llm_best_practice_issues
+                        ):
+                            diff_excerpt = (
+                                "\n".join(chunked.chunks[i] for i in sorted(reviewed_parts))
+                                if reviewed_parts
+                                else diff_content
+                            )
+                            (
+                                llm_security_issues,
+                                llm_performance_issues,
+                                llm_best_practice_issues,
+                                llm_findings_dropped,
+                            ) = await self._verify_llm_findings(
+                                llm_security_issues,
+                                llm_performance_issues,
+                                llm_best_practice_issues,
+                                diff_excerpt=diff_excerpt,
+                                tool_ctx=tool_ctx,
+                                incomplete_reasons=incomplete_reasons,
+                            )
+
+                        logger.info(
+                            f"LLM analysis: {len(llm_security_issues)} security, "
+                            f"{len(llm_performance_issues)} performance, "
+                            f"{len(llm_best_practice_issues)} best practice issues"
+                        )
+
+                        # Step 6: Merge and deduplicate findings
+                        all_security_issues = self._merge_security_issues(
+                            rule_security_issues, llm_security_issues, known_files=known_files
+                        )
+                        all_performance_issues = self._merge_performance_issues(
+                            rule_performance_issues, llm_performance_issues, known_files=known_files
+                        )
+                        all_best_practice_issues = self._merge_best_practice_issues(
+                            llm_best_practice_issues, known_files=known_files
+                        )
+
+                        # P1-22: whether every findings step failed because the model was
+                        # rate-limited. Decided from the steps alone, whatever the summary step does.
+                        steps_ran = security_ran or performance_ran or best_practices_ran
+                        step_rate_limited = (
+                            security_limited,
+                            performance_limited,
+                            best_practices_limited,
+                        )
+                        all_steps_rate_limited = not steps_ran and all(step_rate_limited)
+
+                        # Step 8: Generate executive summary. A provider failure here loses only
+                        # the prose, so fall back to a plain summary and mark the review incomplete.
+                        try:
+                            executive_summary = await self.llm_service.generate_summary(
+                                pr_title=pr_data.title,
+                                pr_author=pr_data.user.login if pr_data.user else "unknown",
+                                pr_description=pr_data.body or "",
+                                security_issues=all_security_issues,
+                                performance_issues=all_performance_issues,
+                                best_practice_issues=all_best_practice_issues,
+                                total_additions=pr_data.additions,
+                                total_deletions=pr_data.deletions,
+                                changed_files=pr_data.changed_files,
+                            )
+                        except LLMError as e:
+                            logger.error(f"Summary generation failed, using fallback: {type(e).__name__}")
+                            if isinstance(e, LLMRateLimitError):
+                                incomplete_reasons.append(f"Summary generation failed: {RATE_LIMITED_TEXT}")
+                            else:
+                                incomplete_reasons.append(f"Summary generation failed ({type(e).__name__}).")
+                            executive_summary = (
+                                f"Automated summary unavailable. Found {len(all_security_issues)} security, "
+                                f"{len(all_performance_issues)} performance and "
+                                f"{len(all_best_practice_issues)} best practice issue(s)."
+                            )
+                        if all_steps_rate_limited:
+                            # Lead with the cause, also when the summary call itself succeeded
+                            executive_summary = (
+                                f"The model was rate-limited, so no analysis step ran; {RETRY_LATER_TEXT} "
+                                + executive_summary
+                            )
+                finally:
+                    if lazy_reader is not None:
+                        await lazy_reader.close()
 
             # Step 7 & 10: Calculate risk level and approval strictly from validated, grounded
             # findings and AnalysisStatus (P2-06). Free-text `executive_summary` and raw PR
@@ -501,7 +616,6 @@ class CodeAnalyzerService:
 
             # Step 12: Build final result
             analysis_duration = time.monotonic() - start_time
-            repository = self._extract_repository(pr_data.html_url, pr_url)
             raw_models_by_role = self.llm_service.models_by_role()
             models_by_role = raw_models_by_role if isinstance(raw_models_by_role, dict) else {}
             svc_model = getattr(self.llm_service, "default_model", None)
@@ -514,9 +628,6 @@ class CodeAnalyzerService:
                 if ":" in configured_model
                 else settings.LLM_PROVIDER
             )
-
-            raw_sha = pr_data.head.get("sha") if isinstance(pr_data.head, dict) else None
-            head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
 
             result = CodeAnalysisResult(
                 pr_number=pr_data.number,
@@ -548,6 +659,7 @@ class CodeAnalyzerService:
                 llm_input_tokens=telemetry.input_tokens,
                 llm_output_tokens=telemetry.output_tokens,
                 llm_total_cost_usd=telemetry.total_cost_usd,
+                llm_findings_dropped_by_verifier=llm_findings_dropped,
             )
 
             logger.info(
@@ -684,6 +796,134 @@ class CodeAnalyzerService:
                 reverse=True,
             )[:MAX_LLM_FINDINGS_PER_ROLE]
         return prepared
+
+    @staticmethod
+    def _build_verifier_payload(
+        security_issues: Sequence[SecurityIssue],
+        performance_issues: Sequence[PerformanceIssue],
+        best_practice_issues: Sequence[BestPracticeIssue],
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[tuple[str, SecurityIssue]],
+        list[tuple[str, PerformanceIssue]],
+        list[tuple[str, BestPracticeIssue]],
+    ]:
+        payload: list[dict[str, Any]] = []
+        sec_tagged: list[tuple[str, SecurityIssue]] = []
+        perf_tagged: list[tuple[str, PerformanceIssue]] = []
+        bp_tagged: list[tuple[str, BestPracticeIssue]] = []
+
+        for idx, sec_item in enumerate(security_issues, start=1):
+            fid = f"S{idx}"
+            sec_tagged.append((fid, sec_item))
+            payload.append(
+                {
+                    "finding_id": fid,
+                    "category": "security",
+                    "severity": sec_item.severity.value,
+                    "title": sec_item.title,
+                    "description": sec_item.description,
+                    "file": sec_item.file,
+                    "line_number": sec_item.line_number,
+                    "code_snippet": sec_item.code_snippet,
+                    "recommendation": sec_item.recommendation,
+                    "cwe_id": sec_item.cwe_id,
+                }
+            )
+
+        for idx, perf_item in enumerate(performance_issues, start=1):
+            fid = f"P{idx}"
+            perf_tagged.append((fid, perf_item))
+            payload.append(
+                {
+                    "finding_id": fid,
+                    "category": "performance",
+                    "severity": perf_item.severity.value,
+                    "title": perf_item.title,
+                    "description": perf_item.description,
+                    "file": perf_item.file,
+                    "line_number": perf_item.line_number,
+                    "code_snippet": perf_item.code_snippet,
+                    "impact": perf_item.impact,
+                    "recommendation": perf_item.recommendation,
+                }
+            )
+
+        for idx, bp_item in enumerate(best_practice_issues, start=1):
+            fid = f"B{idx}"
+            bp_tagged.append((fid, bp_item))
+            payload.append(
+                {
+                    "finding_id": fid,
+                    "category": "best_practice",
+                    "issue_category": bp_item.category,
+                    "severity": bp_item.severity.value,
+                    "title": bp_item.title,
+                    "description": bp_item.description,
+                    "file": bp_item.file,
+                    "line_number": bp_item.line_number,
+                    "code_snippet": bp_item.code_snippet,
+                    "recommendation": bp_item.recommendation,
+                }
+            )
+
+        return payload, sec_tagged, perf_tagged, bp_tagged
+
+    async def _verify_llm_findings(
+        self,
+        security_issues: list[SecurityIssue],
+        performance_issues: list[PerformanceIssue],
+        best_practice_issues: list[BestPracticeIssue],
+        *,
+        diff_excerpt: str,
+        tool_ctx: PRToolContext | None,
+        incomplete_reasons: list[str],
+    ) -> tuple[list[SecurityIssue], list[PerformanceIssue], list[BestPracticeIssue], int]:
+        payload, sec_tagged, perf_tagged, bp_tagged = self._build_verifier_payload(
+            security_issues, performance_issues, best_practice_issues
+        )
+        verifier_tools = build_read_only_tools(tool_ctx) if tool_ctx is not None else ()
+        try:
+            if verifier_tools:
+                report = await self.llm_service.verify_findings(
+                    payload, diff_excerpt, tools=verifier_tools
+                )
+            else:
+                report = await self.llm_service.verify_findings(payload, diff_excerpt)
+        except LLMError as e:
+            logger.error(f"Finding verification failed: {type(e).__name__}")
+            incomplete_reasons.append(
+                f"Finding verification failed ({type(e).__name__}); "
+                "unverified LLM findings were kept."
+            )
+            return security_issues, performance_issues, best_practice_issues, 0
+
+        verdict_by_id: dict[str, str] = {}
+        for decision in report.decisions:
+            fid = decision.finding_id.strip().upper()
+            if fid and verdict_by_id.get(fid) != "keep":
+                verdict_by_id[fid] = decision.verdict
+
+        kept_sec = [item for fid, item in sec_tagged if verdict_by_id.get(fid) != "drop"]
+        kept_perf = [item for fid, item in perf_tagged if verdict_by_id.get(fid) != "drop"]
+        kept_bp = [item for fid, item in bp_tagged if verdict_by_id.get(fid) != "drop"]
+        dropped = (
+            (len(sec_tagged) - len(kept_sec))
+            + (len(perf_tagged) - len(kept_perf))
+            + (len(bp_tagged) - len(kept_bp))
+        )
+        if dropped:
+            logger.info(f"Finding verifier dropped {dropped} candidate LLM finding(s)")
+        self._on_llm_findings_verified(kept_sec, kept_perf, kept_bp)
+        return kept_sec, kept_perf, kept_bp, dropped
+
+    def _on_llm_findings_verified(
+        self,
+        security_issues: list[SecurityIssue],
+        performance_issues: list[PerformanceIssue],
+        best_practice_issues: list[BestPracticeIssue],
+    ) -> None:
+        """Hook called with the LLM findings that survived verification (no-op by default)."""
 
     @staticmethod
     def _extract_repository(html_url: str, fallback_url: str) -> str:

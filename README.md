@@ -23,7 +23,7 @@ configuration, not code.
 | Parses PR diffs per file and hunk | `app/utils/diff_parser.py`, `tests/test_diff_parser.py` |
 | Rule-based security checks (SQL injection, hardcoded secrets, unsafe deserialization, command injection, XSS, path traversal, weak crypto, insecure random, missing auth check, debug mode), with CWE ids | `app/utils/security_rules.py`, `tests/test_security_rules.py` |
 | Rule-based performance checks (N+1 queries, nested loops, blocking I/O, string concatenation, missing index, and others) | `app/utils/performance_rules.py`, `tests/test_performance_rules.py` |
-| LLM analysis in four roles: security, performance, best practices, summary | `app/services/llm_service.py`, `app/llm/types.py`, `tests/test_llm_summary.py` |
+| LLM analysis in five roles: security, performance, best practices, summary, and an optional finding verifier (read-only PR code tools, off by default) | `app/services/llm_service.py`, `app/services/review_tools.py`, `app/llm/types.py`, `tests/test_llm_summary.py`, `tests/test_p303_tools_and_verifier.py` |
 | Provider-agnostic model layer on Pydantic AI: Google, OpenAI, Anthropic and any OpenAI-compatible server; per-role models; ordered fallback models | `app/llm/`, `tests/test_llm_contract.py` |
 | Risk level and approval recommendation | `app/services/code_analyzer.py`, `tests/test_code_analyzer.py` |
 | Fail-closed results (see below) | `tests/test_fail_closed.py` |
@@ -110,7 +110,10 @@ All settings are environment variables (or `.env`). [`.env.example`](.env.exampl
 | `GITHUB_WEBHOOK_INLINE_COMMENTS` | no | Set to `true` to post inline PR review comments from `/webhooks/github` instead of one summary comment (default `false`) |
 | `API_KEY` | yes | Bearer key for `/rpc` and `/a2a/*`. At least 32 characters; startup fails if shorter or still the placeholder |
 | `LLM_MODEL` | yes in practice | `<provider>:<model-id>`; providers `google`, `openai`, `anthropic`, `openai-compatible`. A value without a provider prefix is rejected with an explanatory error |
-| `LLM_MODEL_SECURITY`, `_PERFORMANCE`, `_BEST_PRACTICES`, `_SUMMARY` | no | Per-role model; empty uses `LLM_MODEL` |
+| `LLM_MODEL_SECURITY`, `_PERFORMANCE`, `_BEST_PRACTICES`, `_SUMMARY`, `_VERIFIER` | no | Per-role model; empty uses `LLM_MODEL` |
+| `LLM_ENABLE_CODE_TOOLS` | no | Default `false`. Lets specialists and the verifier call bounded read-only tools (`list_pr_files`, `read_file_snippet`, `search_pr_diff`); needs a model with tool support |
+| `LLM_ENABLE_VERIFIER` | no | Default `false`. Runs a verifier pass that drops LLM findings disproven by the code; rule findings are never dropped, and a verifier error keeps all findings and marks the review incomplete |
+| `LLM_MAX_TOOL_CALLS` | no | Default `6`. Tool-call budget per agent run |
 | `LLM_FALLBACK_MODELS` | no | Comma-separated models tried in order when a call fails |
 | `LLM_STRUCTURED_OUTPUT_MODE` | no | Structured findings mode: `auto` (default), `native`, `tool` or `prompted` |
 | `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_MAX_RETRIES`, `LLM_TIMEOUT_SECONDS` | no | Defaults 0.3, 4000, 2, 120 |

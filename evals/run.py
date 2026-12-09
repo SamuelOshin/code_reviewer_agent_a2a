@@ -192,6 +192,9 @@ def _run(args: argparse.Namespace) -> int:
         "chunk_concurrency": settings.LLM_CHUNK_CONCURRENCY,
         "min_severity": settings.LLM_MIN_SEVERITY,
         "review_budget_seconds": settings.LLM_REVIEW_BUDGET_SECONDS,
+        "enable_code_tools": settings.LLM_ENABLE_CODE_TOOLS,
+        "enable_verifier": settings.LLM_ENABLE_VERIFIER,
+        "max_tool_calls": settings.LLM_MAX_TOOL_CALLS,
     }
     if args.mode == "llm":
         configured = model_settings(args.model, args.role_model)

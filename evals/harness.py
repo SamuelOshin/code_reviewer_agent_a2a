@@ -82,6 +82,21 @@ class RecordingClient:
         }
 
 
+class _OfflineGitHubService:
+    """Stands in for GitHubMCPService in evals: no network, every file read fails."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return None
+
+    async def get_file_content(self, *args, **kwargs):
+        from app.services.github_mcp import GitHubMCPError
+
+        raise GitHubMCPError("File reads are disabled in evals")
+
+
 class _CaseAnalyzer(CodeAnalyzerService):
     """The app's analyzer, reading one case instead of GitHub."""
 
@@ -89,6 +104,16 @@ class _CaseAnalyzer(CodeAnalyzerService):
         # Not super().__init__(): it builds a model client from the app settings
         self.llm_service = llm_service
         self.case = case
+        self.verified: tuple[list, list, list] | None = None
+        # Code tools must never reach GitHub from an eval: file reads fail closed
+        self._github_service_factory = _OfflineGitHubService  # type: ignore[assignment]
+
+    def _on_llm_findings_verified(self, security_issues, performance_issues, best_practice_issues):
+        self.verified = (
+            list(security_issues),
+            list(performance_issues),
+            list(best_practice_issues),
+        )
 
     async def _fetch_pr_data(self, pr_url: str):
         files = [
@@ -123,6 +148,13 @@ class _CaseAnalyzer(CodeAnalyzerService):
     def model_only_findings(self, reported: dict[str, list]) -> tuple[Finding, ...]:
         """The model's findings filtered and merged as the app would with no rule hits."""
         min_rank = self._min_llm_severity_rank()
+        if self.verified is not None:
+            # The verifier ran: score what survived it, as the app would report
+            reported = {
+                "security": self.verified[0],
+                "performance": self.verified[1],
+                "best_practice": self.verified[2],
+            }
 
         def _keep(items: list) -> list:
             return [

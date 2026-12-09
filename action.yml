@@ -25,6 +25,10 @@ inputs:
     description: Optional summary role model override
     required: false
     default: ""
+  llm-model-verifier:
+    description: Optional verifier role model override
+    required: false
+    default: ""
   llm-fallback-models:
     description: Optional comma-separated fallback models
     required: false
@@ -43,6 +47,18 @@ inputs:
     default: ""
   llm-min-severity:
     description: Optional minimum severity kept for LLM findings (info, low, medium, high, critical)
+    required: false
+    default: ""
+  llm-enable-code-tools:
+    description: Optional override to enable bounded read-only PR code tools (true/false)
+    required: false
+    default: ""
+  llm-enable-verifier:
+    description: Optional override to enable the Finding Verifier pass (true/false)
+    required: false
+    default: ""
+  llm-max-tool-calls:
+    description: Optional override for max read-only tool calls per agent invocation (1-20)
     required: false
     default: ""
   pr-url:
@@ -91,11 +107,15 @@ runs:
         LLM_MODEL_PERFORMANCE: ${{ inputs.llm-model-performance }}
         LLM_MODEL_BEST_PRACTICES: ${{ inputs.llm-model-best-practices }}
         LLM_MODEL_SUMMARY: ${{ inputs.llm-model-summary }}
+        INPUT_LLM_MODEL_VERIFIER: ${{ inputs.llm-model-verifier }}
         LLM_FALLBACK_MODELS: ${{ inputs.llm-fallback-models }}
         INPUT_LLM_MAX_DIFF_CHARS: ${{ inputs.llm-max-diff-chars }}
         INPUT_LLM_MAX_DIFF_CHUNKS: ${{ inputs.llm-max-diff-chunks }}
         INPUT_LLM_CHUNK_CONCURRENCY: ${{ inputs.llm-chunk-concurrency }}
         INPUT_LLM_MIN_SEVERITY: ${{ inputs.llm-min-severity }}
+        INPUT_LLM_ENABLE_CODE_TOOLS: ${{ inputs.llm-enable-code-tools }}
+        INPUT_LLM_ENABLE_VERIFIER: ${{ inputs.llm-enable-verifier }}
+        INPUT_LLM_MAX_TOOL_CALLS: ${{ inputs.llm-max-tool-calls }}
         INPUT_PR_URL: ${{ inputs.pr-url }}
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         INPUT_REVIEW_EVENT: ${{ inputs.review-event }}
@@ -113,6 +133,18 @@ runs:
         fi
         if [ -n "${INPUT_LLM_MIN_SEVERITY}" ]; then
           export LLM_MIN_SEVERITY="${INPUT_LLM_MIN_SEVERITY}"
+        fi
+        if [ -n "${INPUT_LLM_MODEL_VERIFIER}" ]; then
+          export LLM_MODEL_VERIFIER="${INPUT_LLM_MODEL_VERIFIER}"
+        fi
+        if [ -n "${INPUT_LLM_ENABLE_CODE_TOOLS}" ]; then
+          export LLM_ENABLE_CODE_TOOLS="${INPUT_LLM_ENABLE_CODE_TOOLS}"
+        fi
+        if [ -n "${INPUT_LLM_ENABLE_VERIFIER}" ]; then
+          export LLM_ENABLE_VERIFIER="${INPUT_LLM_ENABLE_VERIFIER}"
+        fi
+        if [ -n "${INPUT_LLM_MAX_TOOL_CALLS}" ]; then
+          export LLM_MAX_TOOL_CALLS="${INPUT_LLM_MAX_TOOL_CALLS}"
         fi
         args=()
         if [ -n "${INPUT_REVIEW_EVENT}" ]; then
