@@ -13,9 +13,9 @@ read this file alone and continue the work.
 | | |
 |---|---|
 | **Current phase** | Phase 2: modernize the core |
-| **Active task** | None. `P2-03` (inline PR review comments via GitHub Action, CLI, and optional webhook mode) is `done` on `feat/p2-03-inline-pr-review` (PR #28, verified live on GitHub Actions run `48161122679`, review `6250741505` with 27 inline diff-anchored threads) |
-| **Next action** | Review and merge PR #28 (`feat/p2-03-inline-pr-review`). Then pick up `P2-06` (prompt-injection defense), `P3-01` paid two-model run, `P2-11`, `P2-13`, or `P2-05` |
-| **Working branch** | `feat/p2-03-inline-pr-review` (PR #28, in squad worktree, off `main` `25ab408`). Start each new task on its own branch from `main` |
+| **Active task** | `P2-14` (larger configurable diff chunks, source-first ordering, bounded chunk concurrency, `[Lxx]` diff line annotations, and `LLM_MIN_SEVERITY` nit filtering) is `done` on `feat/p2-14-diff-chunking-and-signal` |
+| **Next action** | Commit, push, and merge `feat/p2-14-diff-chunking-and-signal`. Then pick up `P3-01` paid two-model run, `P3-03` (read-only code tools + finding verifier), `P2-11`, `P2-13`, or `P2-05` |
+| **Working branch** | `feat/p2-14-diff-chunking-and-signal` (in squad worktree, off `main` `b8f6297`). Start each new task on its own branch from `main` |
 | **Blockers** | None. Owner approved running repo code on 2026-11-12. Use `uv` for everything (`uv sync`, `uv run`). If an install fails on a Windows cache file lock, retry or set a different `UV_CACHE_DIR` |
 | **Working rule** | Parallel agents don't edit this file. The coordinating session records their results |
 
@@ -292,6 +292,7 @@ in CI, and the README is accurate.
 | P2-11 | todo | Implement the rest of the A2A v1.0 task methods: `GetTask`, `CancelTask` and the push-config methods. The agent card says `pushNotifications: true`, which a2a-sdk clients read as meaning these exist, and `returnImmediately` returns a message instead of a task, so a client has nothing to poll | P2-02 | The a2a-sdk client can send with `returnImmediately`, poll `GetTask` to completion, and manage push configs |
 | P2-12 | done | Report files GitHub sends without a patch (binary files and diffs too large for the API). `code_analyzer.py` now detects patchless files, records them in `incomplete_reasons`, fails closed, and short-circuits all-patchless PRs | P2-07 | Test: a PR with a patchless file is `incomplete` or names the file as not reviewed, and never approves on its account |
 | P2-13 | todo | Price failed model calls. Errors carry no usage, so a call whose output fails validation is billed but not counted, and evals show cost as a lower bound. Pass `usage=RunUsage()` into `Agent.run` in the model layer and attach it to the mapped error (a probe showed the usage survives a failed run) | P3-01 | Test: a failed output validation reports its tokens and cost, and the eval cost is no longer a lower bound |
+| P2-14 | done | Larger configurable diff chunks (`LLM_MAX_DIFF_CHARS`, default `24000`), source-first file ordering (`prioritize_files=True`), bounded chunk concurrency (`LLM_CHUNK_CONCURRENCY`, default `2`), `[Lxx]` new-file line annotations in LLM prompts, `LLM_MIN_SEVERITY` filtering for LLM findings (default `low`, preserving rule findings), materiality prompt updates, and Action/workflow env pass-through | P2-03, P2-07 | Tests cover chunk sizing, source-first ordering, `[Lxx]` annotations, bounded concurrency, min-severity filtering, and Action env safety |
 
 ### Phase 3: the portfolio piece
 
@@ -315,7 +316,7 @@ Keep this honest. It records what has actually been proven.
 
 | Check | State | Notes |
 |---|---|---|
-| Test suite | Passing 2026-12-08 | On `feat/p2-03-inline-pr-review`: **1250 passed** (including 35 new tests in `tests/test_p203_inline_review.py`). LLM, GitHub and push calls are mocked; no real provider was called |
+| Test suite | Passing 2026-12-09 | On `feat/p2-14-diff-chunking-and-signal`: **1469 passed** (including 52 new tests in `tests/test_p214_chunking_and_signal.py`). LLM, GitHub and push calls are mocked; no real provider was called |
 | App startup | Starts in-process | `/`, `/health` (`healthy`), `/ready` and the agent card return 200, with or without `SECRET_KEY`. Real GitHub and LLM calls tested 2026-11-15 through `/rpc` `analyze_pr` on two providers (`P1-05`), and on 2026-12-08 through the GitHub Action (`action.yml` / `.github/workflows/pr-review.yml`) on PR #28 using `openai-compatible:anthropic/claude-haiku-5-5` via OpenRouter (posting 27 inline review threads and failing closed as `Incomplete` at `LLM_MAX_DIFF_CHUNKS=8`); the `/webhooks/github` and A2A push paths are still untested against live services |
 | Docker | Passing 2026-11-12 | From `.env.example` copied to `.env`, `docker compose up --build` reached `healthy` (Docker 29.8). `/health` returned 200 from this app. The container runs as `appuser` with no Node.js. Tested on host port 8010, because another local service holds 8000 |
 | CI | Passing 2026-11-13 | Green on GitHub for PR #2 at `549f481` (ruff, pytest with coverage, `pip-audit`). GitGuardian also passed |
@@ -333,6 +334,11 @@ Keep this honest. It records what has actually been proven.
 ## 9. Session log
 
 Newest first. Keep entries short.
+
+### 2026-12-09: `P2-14` diff chunk sizing, `[Lxx]` line annotations, concurrency, and nit filtering completed
+
+- **Done:** On `feat/p2-14-diff-chunking-and-signal` (off `main` `b8f6297`): added `LLM_MAX_DIFF_CHARS` (default `24000`), `LLM_CHUNK_CONCURRENCY` (default `2`), and `LLM_MIN_SEVERITY` (default `low`) in `app/core/config.py`, `.env.example`, `action.yml`, `.github/workflows/pr-review.yml`, and `README.md`; added source-first `prioritize_files` ordering and `annotate_diff_line_numbers` (`[Lxx]` prefixes) in `app/utils/diff_chunker.py` using shared `is_doc_file`/`is_test_file` helpers in `app/utils/rule_filters.py`; wired `[Lxx]` annotation + materiality rules into `app/services/llm_service.py` and `config/prompts/*.txt`; wired bounded chunk concurrency and `LLM_MIN_SEVERITY` LLM-only filtering into `app/services/code_analyzer.py`; recorded new limits in `evals/run.py`, `evals/report.py`, and `evals/harness.py`; added 52 tests in `tests/test_p214_chunking_and_signal.py`.
+- **Verified:** `ruff check .` clean; `mypy app` 0 new errors; `pytest -q` **1469 passed** (mocked GitHub and LLM); cold Pro review findings (subprocess `cwd=ROOT`, `README.md` sync, eval config/comparison & `model_only` severity parity) fixed and re-verified.
 
 ### 2026-12-09: `P2-08` rule tuning and docs/test filtering completed
 

@@ -33,7 +33,10 @@ def by_id(cases, case_id):
 @pytest.fixture(autouse=True)
 def _default_review_limits(monkeypatch):
     """A developer's .env must not change what these tests see."""
+    monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
     monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHUNKS", 8)
+    monkeypatch.setattr(settings, "LLM_CHUNK_CONCURRENCY", 2)
+    monkeypatch.setattr(settings, "LLM_MIN_SEVERITY", "low")
     monkeypatch.setattr(settings, "LLM_REVIEW_BUDGET_SECONDS", 150.0)
 
 
@@ -127,7 +130,13 @@ class TestDataset:
 
 @pytest.fixture(scope="module")
 def results():
-    return asyncio.run(harness.run_cases(load_cases(), "fake"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
+        mp.setattr(settings, "LLM_MAX_DIFF_CHUNKS", 8)
+        mp.setattr(settings, "LLM_CHUNK_CONCURRENCY", 2)
+        mp.setattr(settings, "LLM_MIN_SEVERITY", "low")
+        mp.setattr(settings, "LLM_REVIEW_BUDGET_SECONDS", 150.0)
+        return asyncio.run(harness.run_cases(load_cases(), "fake"))
 
 
 class TestFakeRun:

@@ -40,6 +40,10 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           llm-model: ${{ vars.LLM_MODEL }}
+          llm-max-diff-chars: ${{ vars.LLM_MAX_DIFF_CHARS }}
+          llm-max-diff-chunks: ${{ vars.LLM_MAX_DIFF_CHUNKS }}
+          llm-chunk-concurrency: ${{ vars.LLM_CHUNK_CONCURRENCY }}
+          llm-min-severity: ${{ vars.LLM_MIN_SEVERITY }}
           pr-number: ${{ inputs.pr_number }}
           review-event: ${{ vars.GITHUB_REVIEW_EVENT_MODE || 'comment' }}
           max-inline-comments: ${{ vars.GITHUB_REVIEW_MAX_INLINE_COMMENTS || '30' }}

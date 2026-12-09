@@ -345,6 +345,11 @@ LONG_DIFF = file_diff("early.py", 300) + file_diff("late.py", 2, extra=BUG_MARKE
 
 
 class TestWholePrReview:
+    @pytest.fixture(autouse=True)
+    def _p207_chunk_settings(self, monkeypatch):
+        monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
+        monkeypatch.setattr(settings, "LLM_CHUNK_CONCURRENCY", 1)
+
     @pytest.mark.asyncio
     async def test_a_bug_past_the_old_8000_character_limit_is_reviewed(self):
         """Acceptance check for P2-07."""
@@ -578,13 +583,19 @@ class TestWholePrReview:
         await run(analyzer, github)
         for prompt in prompts[Role.SECURITY]:
             diff_part = prompt.split("```diff\n", 1)[1].rsplit("\n```", 1)[0]
-            assert len(diff_part) <= MAX_DIFF_CHARS
+            raw_diff_part = re.sub(r"^\[L[0-9]+\] ", "", diff_part, flags=re.MULTILINE)
+            assert len(raw_diff_part) <= MAX_DIFF_CHARS
 
 
 class TestCoverageCountsOnlyReviewedParts:
     """S1: a chunk on which every findings step failed was not reviewed."""
 
     FINDINGS_ROLES = (Role.SECURITY, Role.PERFORMANCE, Role.BEST_PRACTICES)
+
+    @pytest.fixture(autouse=True)
+    def _p207_chunk_settings(self, monkeypatch):
+        monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
+        monkeypatch.setattr(settings, "LLM_CHUNK_CONCURRENCY", 1)
 
     @staticmethod
     def six_files():
@@ -687,6 +698,11 @@ class TestCoverageCountsOnlyReviewedParts:
 
 class TestBestPracticeDuplicates:
     """S2: best-practice steps run once per part, so repeats must be merged."""
+
+    @pytest.fixture(autouse=True)
+    def _p207_chunk_settings(self, monkeypatch):
+        monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
+        monkeypatch.setattr(settings, "LLM_CHUNK_CONCURRENCY", 1)
 
     @staticmethod
     def finding(

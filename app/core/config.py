@@ -75,9 +75,10 @@ class Settings(BaseSettings):
 
     # Longest a blocking A2A message/send may run before it returns a JSON-RPC error
     # (P1-15). A review makes three findings calls per diff chunk (see
-    # LLM_MAX_DIFF_CHUNKS) plus a summary call, one after another and each bounded by
-    # LLM_TIMEOUT_SECONDS. LLM_REVIEW_BUDGET_SECONDS stops new chunks in time; keep
-    # this above it with room for the last chunk's calls and the summary.
+    # LLM_MAX_DIFF_CHUNKS), running up to LLM_CHUNK_CONCURRENCY chunks concurrently,
+    # plus a summary call, each bounded by LLM_TIMEOUT_SECONDS.
+    # LLM_REVIEW_BUDGET_SECONDS stops new chunk batches in time; keep this above it
+    # with room for the last batch and the summary.
     A2A_BLOCKING_TIMEOUT_SECONDS: float = Field(300.0, gt=0, le=3600)
 
     # Browser origins allowed by CORS, comma-separated (e.g. https://app.example.com).
@@ -107,10 +108,19 @@ class Settings(BaseSettings):
     # Retries for transient provider errors, applied the same way for every provider
     LLM_MAX_RETRIES: int = Field(2, ge=0)
     LLM_TIMEOUT_SECONDS: float = Field(120.0, gt=0)
-    # Most diff chunks (MAX_DIFF_CHARS each) the LLM reviews per PR (P2-07). Each
+    # Max raw diff characters per LLM chunk (P2-14). Replaces the historical 8,000-char
+    # cap so modern models review larger chunks with fewer calls.
+    LLM_MAX_DIFF_CHARS: int = Field(default=24000, ge=1000, le=100000)
+    # Most diff chunks (LLM_MAX_DIFF_CHARS each) the LLM reviews per PR (P2-07). Each
     # chunk costs three model calls. A diff needing more chunks is reviewed up to this
     # cap and marked incomplete, with the uncovered part stated in the result.
     LLM_MAX_DIFF_CHUNKS: int = Field(8, ge=1, le=50)
+    # Max diff chunks reviewed concurrently per PR (P2-14).
+    LLM_CHUNK_CONCURRENCY: int = Field(default=2, ge=1, le=8)
+    # Minimum severity kept for LLM findings (P2-14): info, low, medium, high, critical.
+    # Default "low" drops INFO noise while keeping all actionable findings; rule-based
+    # findings are never filtered by this setting.
+    LLM_MIN_SEVERITY: str = "low"
     # Time after which the review starts no new diff chunk (P2-07). The chunk in
     # progress finishes, then the summary runs; unreviewed chunks are reported and the
     # review is marked incomplete. The default leaves the 300 s blocking A2A timeout
@@ -206,6 +216,16 @@ class Settings(BaseSettings):
         normalized = value.strip().lower()
         if normalized not in {"comment", "verdict"}:
             raise ValueError("GITHUB_REVIEW_EVENT_MODE must be 'comment' or 'verdict'")
+        return normalized
+
+    @field_validator("LLM_MIN_SEVERITY")
+    @classmethod
+    def _valid_llm_min_severity(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"info", "low", "medium", "high", "critical"}:
+            raise ValueError(
+                "LLM_MIN_SEVERITY must be one of: info, low, medium, high, critical"
+            )
         return normalized
 
     @model_validator(mode="after")

@@ -147,13 +147,16 @@ class TestParsing:
 
     @pytest.mark.asyncio
     async def test_diff_sent_to_llm_is_capped(self):
-        """The diff passed to the prompt must be capped at MAX_DIFF_CHARS."""
+        """The diff passed to the prompt must be capped at settings.LLM_MAX_DIFF_CHARS."""
+        from app.core.config import settings
+
         client = fake_client({})
         service = LLMService(client=client)
-        await service.analyze_security("x" * (MAX_DIFF_CHARS + 500), [])
+        cap = settings.LLM_MAX_DIFF_CHARS
+        await service.analyze_security("x" * (cap + 500), [])
         prompt = client.generate.await_args.args[1]
-        assert "x" * MAX_DIFF_CHARS in prompt
-        assert "x" * (MAX_DIFF_CHARS + 1) not in prompt
+        assert "x" * cap in prompt
+        assert "x" * (cap + 1) not in prompt
 
 
 # --- The verdict --------------------------------------------------------------------
@@ -209,6 +212,7 @@ class TestNeverApproves:
     async def test_truncated_diff_is_reported_and_never_approves(self, monkeypatch):
         # P2-07: a long diff is chunked, so only a diff past LLM_MAX_DIFF_CHUNKS is cut
         from app.core.config import settings
+        monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHARS", MAX_DIFF_CHARS)
         monkeypatch.setattr(settings, "LLM_MAX_DIFF_CHUNKS", 1)
         padding = "".join(f"+    line_{i} = {i}\n" for i in range(MAX_DIFF_CHARS // 10))
         diff = SAFE_DIFF + padding

@@ -42,7 +42,6 @@ for _name, _value in _UNUSED_REQUIRED_SETTINGS.items():
 
 from app.core.config import settings  # noqa: E402
 from app.llm import LLMClient, LLMConfigurationError, Role, build_client  # noqa: E402
-from app.services.llm_service import MAX_DIFF_CHARS  # noqa: E402
 from app.utils.diff_chunker import chunk_diff  # noqa: E402
 from evals import harness, partial  # noqa: E402
 from evals.dataset import DatasetError, load_cases  # noqa: E402
@@ -167,7 +166,15 @@ def _progress(total: int):
 
 def _expected_calls(cases) -> int:
     """Three findings calls per diff part plus one summary, before any retry."""
-    parts = (chunk_diff(c.diff, MAX_DIFF_CHARS, settings.LLM_MAX_DIFF_CHUNKS) for c in cases)
+    parts = (
+        chunk_diff(
+            c.diff,
+            settings.LLM_MAX_DIFF_CHARS,
+            settings.LLM_MAX_DIFF_CHUNKS,
+            prioritize_files=True,
+        )
+        for c in cases
+    )
     return sum(3 * len(p.chunks) + 1 for p in parts)
 
 
@@ -180,7 +187,10 @@ def _run(args: argparse.Namespace) -> int:
     client: LLMClient
     config = {
         "line_tolerance": args.line_tolerance,
+        "max_diff_chars": settings.LLM_MAX_DIFF_CHARS,
         "max_diff_chunks": settings.LLM_MAX_DIFF_CHUNKS,
+        "chunk_concurrency": settings.LLM_CHUNK_CONCURRENCY,
+        "min_severity": settings.LLM_MIN_SEVERITY,
         "review_budget_seconds": settings.LLM_REVIEW_BUDGET_SECONDS,
     }
     if args.mode == "llm":

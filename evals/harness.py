@@ -11,8 +11,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from app.llm import LLMClient
+from app.models.analysis import Severity
 from app.models.github import GitHubUser, PullRequest, PullRequestFile
-from app.services.code_analyzer import CodeAnalyzerService
+from app.services.code_analyzer import SEVERITY_RANK, CodeAnalyzerService
 from app.services.llm_service import LLMService
 from evals.dataset import Case
 from evals.fake import CATEGORY_OF_REPORT, EmptyClient, FakeClient
@@ -120,11 +121,20 @@ class _CaseAnalyzer(CodeAnalyzerService):
         return pr, self.case.diff, files
 
     def model_only_findings(self, reported: dict[str, list]) -> tuple[Finding, ...]:
-        """The model's findings merged as the app would merge them with no rule hits."""
+        """The model's findings filtered and merged as the app would with no rule hits."""
+        min_rank = self._min_llm_severity_rank()
+
+        def _keep(items: list) -> list:
+            return [
+                item
+                for item in items
+                if SEVERITY_RANK.get(getattr(item, "severity", Severity.INFO), 0) >= min_rank
+            ]
+
         return _findings(
-            self._merge_security_issues([], reported["security"]),
-            self._merge_performance_issues([], reported["performance"]),
-            self._merge_best_practice_issues(reported["best_practice"]),
+            self._merge_security_issues([], _keep(reported["security"])),
+            self._merge_performance_issues([], _keep(reported["performance"])),
+            self._merge_best_practice_issues(_keep(reported["best_practice"])),
         )
 
 

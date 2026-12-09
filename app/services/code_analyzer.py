@@ -16,6 +16,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Generic, TypeVar
 from urllib.parse import urlparse
@@ -37,7 +38,6 @@ from app.models.analysis import (
 from app.models.github import PullRequest, PullRequestFile
 from app.services.github_mcp import GitHubMCPService
 from app.services.llm_service import (
-    MAX_DIFF_CHARS,
     LLMService,
     PartialFindingsError,
     capture_llm_telemetry,
@@ -69,6 +69,18 @@ _MAX_PATCHLESS_LISTED = 5
 _clock = time.monotonic
 
 
+@dataclass(frozen=True)
+class _StepChunkOutcome(Generic[IssueT]):
+    """Isolated result of running one LLM step on one diff chunk."""
+
+    skipped_rate_limited: bool = False
+    findings: tuple[IssueT, ...] = ()
+    succeeded: bool = False
+    partial: bool = False
+    rate_limited: bool = False
+    error_type: str | None = None
+
+
 class _LLMStep(Generic[IssueT]):
     """One LLM findings step run over the diff chunks without ending the review.
 
@@ -87,24 +99,47 @@ class _LLMStep(Generic[IssueT]):
         self.rate_limited = False
         self.error_types: list[str] = []
 
-    async def run(self, chunk: str) -> None:
+    async def run_chunk(self, chunk: str) -> _StepChunkOutcome[IssueT]:
         if self.rate_limited:
-            return
+            return _StepChunkOutcome(skipped_rate_limited=True)
         try:
-            self.findings.extend(await self.analyze(chunk))
-            self.succeeded += 1
+            return _StepChunkOutcome(
+                findings=tuple(await self.analyze(chunk)),
+                succeeded=True,
+            )
         except PartialFindingsError as e:
             logger.error(f"{self.name} returned some invalid findings: {type(e).__name__}")
-            self.findings.extend(e.findings)
-            self.succeeded += 1
-            self.partial = True
+            return _StepChunkOutcome(
+                findings=tuple(e.findings),
+                succeeded=True,
+                partial=True,
+            )
         except LLMRateLimitError as e:
             logger.error(f"{self.name} failed: {type(e).__name__}")
-            self.rate_limited = True
-            self.error_types.append(type(e).__name__)
+            return _StepChunkOutcome(
+                rate_limited=True,
+                error_type=type(e).__name__,
+            )
         except Exception as e:
             logger.error(f"{self.name} failed: {type(e).__name__}")
-            self.error_types.append(type(e).__name__)
+            return _StepChunkOutcome(error_type=type(e).__name__)
+
+    def record(self, outcome: _StepChunkOutcome[IssueT]) -> None:
+        if outcome.skipped_rate_limited:
+            return
+        if outcome.findings:
+            self.findings.extend(outcome.findings)
+        if outcome.succeeded:
+            self.succeeded += 1
+        if outcome.partial:
+            self.partial = True
+        if outcome.rate_limited:
+            self.rate_limited = True
+        if outcome.error_type:
+            self.error_types.append(outcome.error_type)
+
+    async def run(self, chunk: str) -> None:
+        self.record(await self.run_chunk(chunk))
 
     def finish(self, parts: int, incomplete_reasons: list[str]) -> tuple[list[IssueT], bool, bool]:
         """Record the outcome over `parts` chunks.
@@ -233,9 +268,15 @@ class CodeAnalyzerService:
                         f"changed file(s) had no patch from GitHub."
                     )
                 else:
-                    # P2-07: the LLM reviews the whole diff in chunks of MAX_DIFF_CHARS, up to
-                    # LLM_MAX_DIFF_CHUNKS; anything past the cap is reported, never dropped quietly
-                    chunked = chunk_diff(diff_content, MAX_DIFF_CHARS, settings.LLM_MAX_DIFF_CHUNKS)
+                    # P2-07 / P2-14: the LLM reviews the prioritized diff in chunks of
+                    # LLM_MAX_DIFF_CHARS, up to LLM_MAX_DIFF_CHUNKS; anything past the cap
+                    # is reported, never dropped quietly
+                    chunked = chunk_diff(
+                        diff_content,
+                        settings.LLM_MAX_DIFF_CHARS,
+                        settings.LLM_MAX_DIFF_CHUNKS,
+                        prioritize_files=True,
+                    )
                     diff_chars_total = chunked.chars_total
                     if len(chunked.chunks) > 1:
                         logger.info(
@@ -243,7 +284,8 @@ class CodeAnalyzerService:
                             f"({chunked.chars_reviewed:,} of {chunked.chars_total:,} characters)"
                         )
 
-                    # Chunk by chunk, running the three independent findings steps concurrently
+                    # Run diff chunks in bounded batches of LLM_CHUNK_CONCURRENCY while
+                    # running the three independent findings steps concurrently per chunk.
                     steps: list[_LLMStep[Any]] = [
                         _LLMStep("Security analysis", lambda c: self.llm_service.analyze_security(c, files)),
                         _LLMStep("Performance analysis", lambda c: self.llm_service.analyze_performance(c, files)),
@@ -255,19 +297,38 @@ class CodeAnalyzerService:
                     reviewed_parts: set[int] = set()
                     out_of_time = False
                     all_rate_limited = False
-                    for index, chunk in enumerate(chunked.chunks):
+                    concurrency = max(1, settings.LLM_CHUNK_CONCURRENCY)
+                    chunk_sem = asyncio.Semaphore(concurrency)
+
+                    async def _run_chunk(chunk_text: str) -> list[_StepChunkOutcome[Any]]:
+                        async with chunk_sem:
+                            return list(
+                                await asyncio.gather(*(step.run_chunk(chunk_text) for step in steps))
+                            )
+
+                    for batch_start in range(0, len(chunked.chunks), concurrency):
                         if all(step.rate_limited for step in steps):
                             all_rate_limited = True  # every step has stopped
                             break
-                        # The first part always runs; later ones only while the budget lasts
-                        if index and _clock() >= deadline:
+                        # The first batch always runs; later ones only while the budget lasts
+                        if batch_start and _clock() >= deadline:
                             out_of_time = True
                             break
-                        succeeded_before = sum(step.succeeded for step in steps)
-                        await asyncio.gather(*(step.run(chunk) for step in steps))
-                        parts_sent += 1
-                        if sum(step.succeeded for step in steps) > succeeded_before:
-                            reviewed_parts.add(index)
+                        batch = list(
+                            enumerate(
+                                chunked.chunks[batch_start : batch_start + concurrency],
+                                start=batch_start,
+                            )
+                        )
+                        batch_outcomes = await asyncio.gather(
+                            *(_run_chunk(chunk_text) for _, chunk_text in batch)
+                        )
+                        for (index, _), chunk_outcomes in zip(batch, batch_outcomes, strict=True):
+                            parts_sent += 1
+                            for step, outcome in zip(steps, chunk_outcomes, strict=True):
+                                step.record(outcome)
+                            if any(outcome.succeeded for outcome in chunk_outcomes):
+                                reviewed_parts.add(index)
                     reviewed = sum(chunked.chunk_chars[i] for i in reviewed_parts)
                     diff_truncated = reviewed < chunked.chars_total
                     # With no limit hit and no part reviewed, each step's own "failed" reason
@@ -580,6 +641,14 @@ class CodeAnalyzerService:
             f"(binary, empty, or too large to diff) and were not reviewed: {listed}."
         )
 
+    @staticmethod
+    def _min_llm_severity_rank() -> int:
+        raw = str(settings.LLM_MIN_SEVERITY).strip().lower()
+        try:
+            return SEVERITY_RANK[Severity(raw)]
+        except ValueError:
+            return SEVERITY_RANK[Severity.LOW]
+
     def _prepare_llm_findings(
         self,
         step_name: str,
@@ -587,8 +656,12 @@ class CodeAnalyzerService:
         known_files: set[str],
         incomplete_reasons: list[str],
     ) -> list[IssueT]:
+        min_rank = self._min_llm_severity_rank()
         prepared: list[IssueT] = []
         for item in findings:
+            severity = getattr(item, "severity", Severity.INFO)
+            if SEVERITY_RANK.get(severity, 0) < min_rank:
+                continue
             file_path = getattr(item, "file", None)
             if known_files and isinstance(file_path, str):
                 norm_file = self._normalize_path(file_path, known_files)
