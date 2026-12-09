@@ -35,6 +35,7 @@ from app.models.analysis import (
     Severity,
 )
 from app.models.github import PullRequestFile
+from app.utils.diff_chunker import annotate_diff_line_numbers
 
 __all__ = [
     "LLMService",
@@ -46,9 +47,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# Most diff text one findings prompt holds. The analyzer splits a longer diff into
-# chunks of this size (P2-07, app/utils/diff_chunker.py); the slice in each prompt
-# is a backstop that never cuts a chunk.
+# Historical per-prompt diff character constant (P2-07). Kept exported for existing
+# callers/tests; active runtime slicing uses settings.LLM_MAX_DIFF_CHARS (P2-14).
 MAX_DIFF_CHARS = 8000
 _DIFF_FILE_RE = re.compile(r"^diff --git a/.+? b/(.+)$", re.MULTILINE)
 _MAX_PROMPT_FILES = 20
@@ -311,8 +311,10 @@ class LLMService:
     ) -> str:
         """Build a findings prompt with all untrusted PR content isolated by a nonce."""
         nonce = secrets.token_hex(8)
-        file_count, file_list = _format_changed_files(diff_content, files)
-        safe_diff = _neutralize_untrusted(diff_content[:MAX_DIFF_CHARS])
+        bounded_diff = diff_content[:settings.LLM_MAX_DIFF_CHARS]
+        file_count, file_list = _format_changed_files(bounded_diff, files)
+        annotated_diff = annotate_diff_line_numbers(bounded_diff)
+        safe_diff = _neutralize_untrusted(annotated_diff)
         safe_files = _wrap_untrusted("untrusted_changed_files", file_list, nonce)
         return (
             f"{task_line}\n"

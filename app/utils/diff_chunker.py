@@ -22,11 +22,15 @@ files that are missing all or part of their text.
 import re
 from dataclasses import dataclass
 
+from app.utils.rule_filters import is_doc_file, is_test_file
+
 _FILE_START = "diff --git "
 # Lines end at "\n" only, as in git. str.splitlines also breaks at U+2028, form
 # feeds and lone "\r", which would shift continuation line numbers (P2-07).
 _LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
 _HUNK_RE = re.compile(r"^@@ -([0-9]+)(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@")
+_DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/.+? b/(.+)$")
+_EVAL_DIR_NAMES: frozenset[str] = frozenset({"eval", "evals"})
 # Room kept in each piece of a split hunk for its continuation header
 _CONTINUED_RESERVE = 72
 
@@ -204,28 +208,158 @@ def _file_pieces(index: int, section: str, max_chars: int) -> list[_Piece]:
     return pieces
 
 
-def chunk_diff(diff: str, max_chars: int, max_chunks: int) -> DiffChunks:
+def _section_filename(section: str) -> str | None:
+    """Extract the target file path from a unified diff file section."""
+    if not section.startswith(_FILE_START):
+        return None
+    header, _ = _split_header(section)
+    header_lines = _lines(header)
+    for line in header_lines:
+        clean = line.rstrip("\r\n")
+        if clean.startswith("+++ b/"):
+            return clean[6:]
+    for line in header_lines:
+        clean = line.rstrip("\r\n")
+        if clean.startswith("rename to "):
+            return clean[10:]
+        if clean.startswith("--- a/"):
+            return clean[6:]
+    first = header_lines[0].rstrip("\r\n") if header_lines else ""
+    match = _DIFF_GIT_PATH_RE.match(first)
+    return match.group(1) if match else None
+
+
+def _file_priority_tier(filename: str | None) -> int:
+    """Priority tier for source-first ordering: 0 source/config, 1 tests/evals, 2 docs."""
+    if not filename:
+        return 0
+    if is_doc_file(filename):
+        return 2
+    if is_test_file(filename):
+        return 1
+    normalized = filename.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    parts = [part for part in normalized.lstrip("/").split("/") if part]
+    dirs_lower = {part.lower() for part in parts[:-1]}
+    if dirs_lower & _EVAL_DIR_NAMES:
+        return 1
+    return 0
+
+
+def _join_sections(sections: list[str]) -> str:
+    """Join file sections without gluing a header onto a line missing trailing newline."""
+    out: list[str] = []
+    for section in sections:
+        if out and out[-1] and not out[-1].endswith("\n"):
+            out.append("\n")
+        out.append(section)
+    return "".join(out)
+
+
+def _join_chunk_pieces(chunk: list[_Piece]) -> str:
+    """Join packed pieces, separating distinct files when a file lacked trailing newline."""
+    out: list[str] = []
+    for idx, piece in enumerate(chunk):
+        if (
+            idx > 0
+            and out[-1]
+            and not out[-1].endswith("\n")
+            and piece.file_index != chunk[idx - 1].file_index
+        ):
+            out.append("\n")
+        out.append(piece.text)
+    return "".join(out)
+
+
+def annotate_diff_line_numbers(diff_text: str) -> str:
+    """Prefix added (`+`) and context (` `) diff lines with `[L{new_ln}] `.
+
+    Tracks the current new-file line number from each unified diff hunk header
+    (`@@ -a,b +c,d @@`, including `(continued)` headers). Leaves file headers,
+    hunk headers, `-` deleted lines, `\\ No newline at end of file`, and non-diff
+    raw text without hunk headers unchanged.
+    """
+    if not diff_text:
+        return diff_text
+
+    out: list[str] = []
+    in_hunk = False
+    new_ln = 0
+    for line in _lines(diff_text):
+        if line.startswith(_FILE_START):
+            in_hunk = False
+            out.append(line)
+            continue
+
+        match = _HUNK_RE.match(line)
+        if match:
+            in_hunk = True
+            new_ln = int(match[2])
+            out.append(line)
+            continue
+
+        if in_hunk:
+            if line.startswith(("+", " ")):
+                out.append(f"[L{new_ln}] {line}")
+                new_ln += 1
+                continue
+            if line.startswith(("-", "\\")):
+                out.append(line)
+                continue
+        out.append(line)
+
+    return "".join(out)
+
+
+def chunk_diff(
+    diff: str,
+    max_chars: int,
+    max_chunks: int,
+    *,
+    prioritize_files: bool = False,
+) -> DiffChunks:
     """Split `diff` into at most `max_chunks` chunks of at most `max_chars` each."""
     if max_chars < 1 or max_chunks < 1:
         raise ValueError("max_chars and max_chunks must be at least 1")
 
     sections = _split_files(diff)
+    if prioritize_files and len(sections) > 1:
+        sections = sorted(sections, key=lambda s: _file_priority_tier(_section_filename(s)))
+
     if len(diff) <= max_chars:
-        # One prompt holds it all, including an empty diff (reviewed as before)
-        return DiffChunks(
-            [diff], len(diff), len(diff), len(sections), 0, 1, [len(diff)],
-            [frozenset({0})] * len(sections),
-        )
+        if not prioritize_files or len(sections) <= 1:
+            # One prompt holds it all, including an empty diff (reviewed as before)
+            return DiffChunks(
+                [diff], len(diff), len(diff), len(sections), 0, 1, [len(diff)],
+                [frozenset({0})] * len(sections),
+            )
+        reordered = _join_sections(sections)
+        if len(reordered) <= max_chars:
+            return DiffChunks(
+                [reordered], len(diff), len(diff), len(sections), 0, 1, [len(diff)],
+                [frozenset({0})] * len(sections),
+            )
 
     pieces = [p for i, s in enumerate(sections) for p in _file_pieces(i, s, max_chars)]
 
-    # Pack pieces in order: small files share a chunk, nothing is reordered
+    # Pack pieces in order: small files share a chunk, nothing is reordered further
     packed: list[list[_Piece]] = []
+    packed_lens: list[int] = []
     for piece in pieces:
-        if packed and sum(len(p.text) for p in packed[-1]) + len(piece.text) <= max_chars:
-            packed[-1].append(piece)
-        else:
-            packed.append([piece])
+        if packed:
+            prev = packed[-1][-1]
+            sep = (
+                1
+                if prev.text and not prev.text.endswith("\n") and piece.file_index != prev.file_index
+                else 0
+            )
+            if packed_lens[-1] + sep + len(piece.text) <= max_chars:
+                packed[-1].append(piece)
+                packed_lens[-1] += sep + len(piece.text)
+                continue
+        packed.append([piece])
+        packed_lens.append(len(piece.text))
 
     kept = packed[:max_chunks]
     reviewed = sum(p.original_chars for chunk in kept for p in chunk)
@@ -240,7 +374,7 @@ def chunk_diff(diff: str, max_chars: int, max_chunks: int) -> DiffChunks:
     ]
     not_fully = len(sections) - len(complete)
     return DiffChunks(
-        chunks=["".join(p.text for p in chunk) for chunk in kept],
+        chunks=[_join_chunk_pieces(chunk) for chunk in kept],
         chars_total=len(diff),
         chars_reviewed=reviewed,
         files_total=len(sections),

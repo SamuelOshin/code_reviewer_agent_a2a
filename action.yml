@@ -29,6 +29,22 @@ inputs:
     description: Optional comma-separated fallback models
     required: false
     default: ""
+  llm-max-diff-chars:
+    description: Optional override for max raw diff characters per LLM chunk (1000-100000)
+    required: false
+    default: ""
+  llm-max-diff-chunks:
+    description: Optional override for max diff chunks reviewed per PR (1-50)
+    required: false
+    default: ""
+  llm-chunk-concurrency:
+    description: Optional override for max diff chunks reviewed concurrently (1-8)
+    required: false
+    default: ""
+  llm-min-severity:
+    description: Optional minimum severity kept for LLM findings (info, low, medium, high, critical)
+    required: false
+    default: ""
   pr-url:
     description: Optional explicit PR URL
     required: false
@@ -76,12 +92,28 @@ runs:
         LLM_MODEL_BEST_PRACTICES: ${{ inputs.llm-model-best-practices }}
         LLM_MODEL_SUMMARY: ${{ inputs.llm-model-summary }}
         LLM_FALLBACK_MODELS: ${{ inputs.llm-fallback-models }}
+        INPUT_LLM_MAX_DIFF_CHARS: ${{ inputs.llm-max-diff-chars }}
+        INPUT_LLM_MAX_DIFF_CHUNKS: ${{ inputs.llm-max-diff-chunks }}
+        INPUT_LLM_CHUNK_CONCURRENCY: ${{ inputs.llm-chunk-concurrency }}
+        INPUT_LLM_MIN_SEVERITY: ${{ inputs.llm-min-severity }}
         INPUT_PR_URL: ${{ inputs.pr-url }}
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         INPUT_REVIEW_EVENT: ${{ inputs.review-event }}
         INPUT_MAX_INLINE_COMMENTS: ${{ inputs.max-inline-comments }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
       run: |
+        if [ -n "${INPUT_LLM_MAX_DIFF_CHARS}" ]; then
+          export LLM_MAX_DIFF_CHARS="${INPUT_LLM_MAX_DIFF_CHARS}"
+        fi
+        if [ -n "${INPUT_LLM_MAX_DIFF_CHUNKS}" ]; then
+          export LLM_MAX_DIFF_CHUNKS="${INPUT_LLM_MAX_DIFF_CHUNKS}"
+        fi
+        if [ -n "${INPUT_LLM_CHUNK_CONCURRENCY}" ]; then
+          export LLM_CHUNK_CONCURRENCY="${INPUT_LLM_CHUNK_CONCURRENCY}"
+        fi
+        if [ -n "${INPUT_LLM_MIN_SEVERITY}" ]; then
+          export LLM_MIN_SEVERITY="${INPUT_LLM_MIN_SEVERITY}"
+        fi
         args=()
         if [ -n "${INPUT_REVIEW_EVENT}" ]; then
           args+=(--event-mode "${INPUT_REVIEW_EVENT}")
