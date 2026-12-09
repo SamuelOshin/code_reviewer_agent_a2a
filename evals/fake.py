@@ -5,9 +5,15 @@ Both implement the part of `app.llm.LLMClient` the review uses, so the real
 """
 
 from collections.abc import Sequence
+from typing import Any
 
 from app.llm import LLMResult, ModelCapabilities, Role, Usage
-from app.models.analysis import BestPracticesReport, PerformanceReport, SecurityReport
+from app.models.analysis import (
+    BestPracticesReport,
+    PerformanceReport,
+    SecurityReport,
+    VerificationReport,
+)
 from evals.dataset import ExpectedLabel
 
 CATEGORY_OF_REPORT = {
@@ -37,8 +43,11 @@ class EmptyClient:
     async def generate(
         self, role: Role, prompt: str, *, instructions=None, output_type=str, tools=()
     ):
+        output: Any
         if output_type is str:
             output = "Scripted summary."
+        elif output_type is VerificationReport:
+            output = VerificationReport(decisions=[])
         else:
             category = CATEGORY_OF_REPORT[output_type]
             output = output_type(findings=self._findings(category, prompt))

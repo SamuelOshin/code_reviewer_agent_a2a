@@ -13,9 +13,9 @@ read this file alone and continue the work.
 | | |
 |---|---|
 | **Current phase** | Phase 2: modernize the core |
-| **Active task** | `P2-14` (larger configurable diff chunks, source-first ordering, bounded chunk concurrency, `[Lxx]` diff line annotations, and `LLM_MIN_SEVERITY` nit filtering) is `done` on `feat/p2-14-diff-chunking-and-signal` |
-| **Next action** | Commit, push, and merge `feat/p2-14-diff-chunking-and-signal`. Then pick up `P3-01` paid two-model run, `P3-03` (read-only code tools + finding verifier), `P2-11`, `P2-13`, or `P2-05` |
-| **Working branch** | `feat/p2-14-diff-chunking-and-signal` (in squad worktree, off `main` `b8f6297`). Start each new task on its own branch from `main` |
+| **Active task** | `P3-03` (read-only PR code tools for specialists plus a finding verifier, both off by default) is `doing` on `feat/p3-03-tools-and-verifier`. Code and tests are done; it stays `doing` until a live `--mode llm` eval comparison shows measured improvement |
+| **Next action** | Commit, push, and open the `P3-03` PR. Then run the live `--mode llm` eval with `LLM_ENABLE_CODE_TOOLS` and `LLM_ENABLE_VERIFIER` on versus off, and mark `P3-03` `done` only if it improves or revert it |
+| **Working branch** | `feat/p3-03-tools-and-verifier` (in squad worktree, off `main` `8c7b210`). Start each new task on its own branch from `main` |
 | **Blockers** | None. Owner approved running repo code on 2026-11-12. Use `uv` for everything (`uv sync`, `uv run`). If an install fails on a Windows cache file lock, retry or set a different `UV_CACHE_DIR` |
 | **Working rule** | Parallel agents don't edit this file. The coordinating session records their results |
 
@@ -137,7 +137,7 @@ knows which provider is running.
 | Capability | Behaviour |
 |---|---|
 | Structured output | Native schema support where the provider has it. Otherwise validate the JSON and retry once. If that still fails, the review fails closed |
-| Tool calling | Needed by specialist agents in `P3-03` |
+| Tool calling | Used by specialist agents and the verifier in `P3-03` (`app/services/review_tools.py`, behind `LLM_ENABLE_CODE_TOOLS`) |
 | Usage reporting | Tokens, cost and latency returned in one format for every provider |
 | Errors | Rate limit, timeout, auth and context-length errors mapped to shared types, with retries in one place |
 | Capabilities | Each model declares what it supports, so a missing feature fails clearly at startup |
@@ -300,7 +300,7 @@ in CI, and the README is accurate.
 |---|---|---|---|---|
 | P3-01 | doing | Build an eval harness with seeded-bug and clean PRs, measuring precision, recall and false-positive rate for any configured model. Built on `feat/p3-01-eval-harness`: `evals/` with 30 synthetic cases (18 seeded bugs, 9 clean, 1 large past 8,000 characters, 2 prompt-injection), `rules`, `fake` and `llm` modes, strict and duplicate-excluded scores, high-severity FPs, model-only contribution (`D-18`), cost and latency, incremental saving and `--compare`. Rules baseline saved. Still open: the two-model comparison, which needs the owner's paid run | P2-01 | One command gives a report. Baseline saved. At least two models compared on quality, cost and latency |
 | P3-02 | todo | Run evals in CI and fail on regressions | P3-01 | A deliberate regression fails CI |
-| P3-03 | todo | Add specialist agents with read-only code tools, plus a verifier for findings | P3-01 | Eval shows measured improvement, or the change is reverted |
+| P3-03 | doing | Add specialist agents with read-only code tools, plus a verifier for findings | P3-01 | Eval shows measured improvement, or the change is reverted |
 | P3-04 | todo | Add a real MCP server exposing the review tools | Phase 2 | Works from an MCP client |
 | P3-05 | todo | Add tracing plus token and cost metrics per review, and use prompt caching | Phase 2 | A review shows its trace, tokens and cost |
 | P3-06 | todo | Persist runs and task state | Phase 2 | Task status survives a restart |
@@ -334,6 +334,13 @@ Keep this honest. It records what has actually been proven.
 ## 9. Session log
 
 Newest first. Keep entries short.
+
+### 2026-12-09: `P3-03` read-only code tools and finding verifier implemented (still `doing`)
+
+- Added `Role.VERIFIER`, `VerificationReport`, `app/services/review_tools.py` (`list_pr_files`, `read_file_snippet`, `search_pr_diff`, bounded by `LLM_MAX_TOOL_CALLS`), and settings `LLM_MODEL_VERIFIER`, `LLM_ENABLE_CODE_TOOLS`, `LLM_ENABLE_VERIFIER`. All default off.
+- The verifier only drops LLM findings, never rule findings. A verifier error keeps every finding and marks the review incomplete. Tool output and verifier prompts use the `P2-06` untrusted-content isolation.
+- Evals never read from GitHub when code tools are on, and `model_score` reflects verified findings.
+- Not verified: live `--mode llm` eval comparison of tools/verifier on versus off. `P3-03` stays `doing` until it shows measured improvement.
 
 ### 2026-12-09: `P2-14` diff chunk sizing, `[Lxx]` line annotations, concurrency, and nit filtering completed
 

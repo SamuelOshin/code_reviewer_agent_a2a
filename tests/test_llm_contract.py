@@ -41,6 +41,7 @@ def make_settings(provider: str, **overrides) -> SimpleNamespace:
         LLM_MODEL_PERFORMANCE="",
         LLM_MODEL_BEST_PRACTICES="",
         LLM_MODEL_SUMMARY="",
+        LLM_MODEL_VERIFIER="",
         LLM_FALLBACK_MODELS="",
         LLM_STRUCTURED_OUTPUT_MODE="auto",
         LLM_TEMPERATURE=0.0,

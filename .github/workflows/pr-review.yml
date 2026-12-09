@@ -44,6 +44,10 @@ jobs:
           llm-max-diff-chunks: ${{ vars.LLM_MAX_DIFF_CHUNKS }}
           llm-chunk-concurrency: ${{ vars.LLM_CHUNK_CONCURRENCY }}
           llm-min-severity: ${{ vars.LLM_MIN_SEVERITY }}
+          llm-model-verifier: ${{ vars.LLM_MODEL_VERIFIER }}
+          llm-enable-code-tools: ${{ vars.LLM_ENABLE_CODE_TOOLS }}
+          llm-enable-verifier: ${{ vars.LLM_ENABLE_VERIFIER }}
+          llm-max-tool-calls: ${{ vars.LLM_MAX_TOOL_CALLS }}
           pr-number: ${{ inputs.pr_number }}
           review-event: ${{ vars.GITHUB_REVIEW_EVENT_MODE || 'comment' }}
           max-inline-comments: ${{ vars.GITHUB_REVIEW_MAX_INLINE_COMMENTS || '30' }}

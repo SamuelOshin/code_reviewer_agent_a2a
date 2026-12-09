@@ -418,9 +418,17 @@ def compare_markdown(data: list[dict]) -> str:
         warnings.append("Different datasets: the quality numbers are not comparable.")
     if len({r["config"].get("line_tolerance") for r in data}) > 1:
         warnings.append("Different line tolerance: findings were matched by different rules.")
-    limits = ("max_diff_chars", "max_diff_chunks", "min_severity", "review_budget_seconds")
+    limits = (
+        "max_diff_chars",
+        "max_diff_chunks",
+        "min_severity",
+        "review_budget_seconds",
+        "enable_code_tools",
+        "enable_verifier",
+        "max_tool_calls",
+    )
     if len({tuple(r["config"].get(k) for k in limits) for r in data}) > 1:
-        warnings.append("Different review limits (chunk size, chunks, min severity or time budget).")
+        warnings.append("Different review limits (chunk size, chunks, min severity, time budget, code tools, verifier or tool-call cap).")
     for name, report in zip(names, data, strict=True):
         cases = report["metrics"]["cases"]
         unfinished = cases["total"] - cases["complete"]

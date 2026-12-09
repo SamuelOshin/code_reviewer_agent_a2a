@@ -9,7 +9,7 @@ and best practice findings.
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
@@ -201,6 +201,22 @@ class BestPracticesReport(BaseModel):
         return _validate_report_findings(data, handler, BestPracticeIssue)
 
 
+class VerifiedFindingDecision(BaseModel):
+    """Verifier verdict for a single candidate LLM finding (P3-03)."""
+
+    finding_id: str
+    verdict: Literal["keep", "drop"]
+    reason: str
+
+
+class VerificationReport(BaseModel):
+    """Schema-enforced output for the Finding Verifier pass (P3-03)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decisions: list[VerifiedFindingDecision]
+
+
 class CodeAnalysisResult(BaseModel):
     """Complete code analysis result for a Pull Request"""
     
@@ -251,6 +267,7 @@ class CodeAnalysisResult(BaseModel):
     llm_input_tokens: int = 0
     llm_output_tokens: int = 0
     llm_total_cost_usd: float | None = None
+    llm_findings_dropped_by_verifier: int = 0
 
     model_config = ConfigDict(json_schema_extra={
             "example": {

@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     LLM_MODEL_PERFORMANCE: str = ""
     LLM_MODEL_BEST_PRACTICES: str = ""
     LLM_MODEL_SUMMARY: str = ""
+    LLM_MODEL_VERIFIER: str = ""
     # Optional comma-separated fallback models, tried in order when a call fails
     LLM_FALLBACK_MODELS: str = ""
     # auto, native, tool or prompted. auto uses native schema output where supported
@@ -108,6 +109,13 @@ class Settings(BaseSettings):
     # Retries for transient provider errors, applied the same way for every provider
     LLM_MAX_RETRIES: int = Field(2, ge=0)
     LLM_TIMEOUT_SECONDS: float = Field(120.0, gt=0)
+    # Attach bounded read-only PR code tools (list_pr_files, read_file_snippet,
+    # search_pr_diff) to specialist agents and verifier when supported (P3-03).
+    LLM_ENABLE_CODE_TOOLS: bool = False
+    # Run the Finding Verifier pass over candidate LLM findings (P3-03).
+    LLM_ENABLE_VERIFIER: bool = False
+    # Max read-only tool calls per agent invocation (P3-03).
+    LLM_MAX_TOOL_CALLS: int = Field(default=6, ge=1, le=20)
     # Max raw diff characters per LLM chunk (P2-14). Replaces the historical 8,000-char
     # cap so modern models review larger chunks with fewer calls.
     LLM_MAX_DIFF_CHARS: int = Field(default=24000, ge=1000, le=100000)

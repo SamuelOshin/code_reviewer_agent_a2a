@@ -626,47 +626,84 @@ class GitHubMCPService:
             logger.warning(f"Failed to fetch PR reviews: {type(e).__name__}")
             return []  # Reviews are optional
     
+    @staticmethod
+    def _validate_file_path(path: str) -> str:
+        """Validate a repository-relative path and reject traversal or control chars."""
+        if not isinstance(path, str):
+            raise GitHubMCPError("Invalid file path")
+        if "\x00" in path or any(ord(ch) < 32 or ch == "\x7f" for ch in path):
+            raise GitHubMCPError("Invalid file path")
+        cleaned = path.strip()
+        if not cleaned or cleaned.startswith(("/", "\\")):
+            raise GitHubMCPError("Invalid file path")
+        segments = re.split(r"[/\\]", cleaned)
+        if ".." in segments or "." in segments or any(seg == "" for seg in segments):
+            raise GitHubMCPError("Invalid file path")
+        return "/".join(segments)
+
     async def get_file_content(
-        self, 
-        owner: str, 
-        repo: str, 
-        path: str, 
-        ref: str | None = None
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        ref: str | None = None,
     ) -> str:
         """
-        Get file content using GitHub API
-        
+        Get file content using GitHub API without blocking the event loop.
+
         Args:
             owner: Repository owner
             repo: Repository name
-            path: File path
+            path: Repository-relative file path
             ref: Git ref (branch, tag, commit SHA)
-        
+
         Returns:
-            File content as string
+            File content as string (empty string for directories or missing content)
         """
         if not self._client:
             raise GitHubMCPError("GitHub client not initialized. Use context manager.")
-        
+
+        clean_path = self._validate_file_path(path)
+
         try:
-            logger.debug(f"Fetching file content: {pr_ref(owner, repo)} {path!r:.200} (ref={ref!r:.100})")
-            repository = self._client.get_repo(f"{owner}/{repo}")
-            
-            # Get file contents with optional ref
-            contents = repository.get_contents(path, ref=ref) if ref else repository.get_contents(path)
-            
-            # Decode base64 content
-            if hasattr(contents, 'decoded_content'):
-                return contents.decoded_content.decode('utf-8')
+            logger.debug(
+                f"Fetching file content: {pr_ref(owner, repo)} {clean_path!r:.200} "
+                f"(ref={ref!r:.100})"
+            )
+            repository = await self._run_sync(self._client.get_repo, f"{owner}/{repo}")
+
+            if ref:
+                contents = await self._run_sync(repository.get_contents, clean_path, ref=ref)
             else:
+                contents = await self._run_sync(repository.get_contents, clean_path)
+
+            if contents is None or isinstance(contents, list):
                 return ""
+            if getattr(contents, "type", None) == "dir":
+                return ""
+
+            try:
+                raw = getattr(contents, "decoded_content", None)
+            except (AssertionError, ValueError):
+                return ""
+            if raw is None:
+                return ""
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", errors="replace")
+            if isinstance(raw, str):
+                return raw
+            return ""
         except GithubException as e:
             # Status only: str(e) carries the GitHub response body (P1-17)
             logger.error(f"Failed to fetch file content: status={e.status}")
             raise GitHubMCPError(f"Failed to fetch file content (status {e.status})") from None
+        except GitHubMCPError:
+            raise
         except Exception as e:
             error_id = new_error_id()
-            logger.error(f"Failed to fetch file content [error_id={error_id}]: {type(e).__name__}")
+            logger.error(
+                f"Failed to fetch file content [error_id={error_id}]: {type(e).__name__}"
+            )
             raise GitHubMCPError(f"Failed to fetch file content (error id: {error_id})") from None
     
     async def get_pr_with_diff(
