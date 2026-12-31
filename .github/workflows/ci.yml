@@ -35,7 +35,7 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --all-extras
 
       - name: Lint (ruff)
         run: uv run --frozen ruff check .
@@ -45,5 +45,5 @@ jobs:
 
       - name: Dependency audit (pip-audit)
         run: |
-          uv export --frozen --no-hashes --no-emit-project > "$RUNNER_TEMP/requirements-audit.txt"
+          uv export --frozen --all-extras --no-hashes --no-emit-project > "$RUNNER_TEMP/requirements-audit.txt"
           uv run --frozen pip-audit -r "$RUNNER_TEMP/requirements-audit.txt" --no-deps --disable-pip

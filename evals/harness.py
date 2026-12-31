@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from app.core.tracing import suppress_tracing
 from app.llm import LLMClient
 from app.models.analysis import Severity
 from app.models.github import GitHubUser, PullRequest, PullRequestFile
@@ -258,6 +259,33 @@ async def run_case(
     )
 
 
+def _check_mode(mode: str, client_for: Callable[[Case], LLMClient] | None) -> None:
+    if mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}: use one of {MODES}")
+    if mode == "llm" and client_for is None:
+        raise ValueError("llm mode needs a model client")
+
+
+async def review_case(
+    case: Case,
+    mode: str,
+    client_for: Callable[[Case], LLMClient] | None = None,
+    line_tolerance: int = DEFAULT_LINE_TOLERANCE,
+) -> CaseResult:
+    """Run one case in one of the modes, which `run_cases` describes."""
+    _check_mode(mode, client_for)
+    if mode == "rules":
+        # The empty client stands in for "no model", so there is no usage to report
+        result = await run_case(case, EmptyClient(), line_tolerance)
+        no_usage = RecordingClient(EmptyClient()).usage()
+        return replace(result, usage=no_usage, answering_models=[], model_score=None)
+    client = client_for(case) if client_for else FakeClient(case.labels)
+    result = await run_case(case, client, line_tolerance)
+    with suppress_tracing():  # a second review of the same case would clutter its trace
+        rules = await run_case(case, EmptyClient(), line_tolerance)
+    return replace(result, rules_score=rules.score)
+
+
 async def run_cases(
     cases: list[Case],
     mode: str,
@@ -271,22 +299,10 @@ async def run_cases(
     zero. The other modes also review each case with the rules alone (free), to show
     what the model adds.
     """
-    if mode not in MODES:
-        raise ValueError(f"Unknown mode {mode!r}: use one of {MODES}")
-    if mode == "llm" and client_for is None:
-        raise ValueError("llm mode needs a model client")
+    _check_mode(mode, client_for)
     results = []
     for case in cases:
-        if mode == "rules":
-            # The empty client stands in for "no model", so there is no usage to report
-            result = await run_case(case, EmptyClient(), line_tolerance)
-            no_usage = RecordingClient(EmptyClient()).usage()
-            result = replace(result, usage=no_usage, answering_models=[], model_score=None)
-        else:
-            client = client_for(case) if client_for else FakeClient(case.labels)
-            result = await run_case(case, client, line_tolerance)
-            rules = await run_case(case, EmptyClient(), line_tolerance)
-            result = replace(result, rules_score=rules.score)
+        result = await review_case(case, mode, client_for, line_tolerance)
         results.append(result)
         if progress:
             progress(result)

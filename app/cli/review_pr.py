@@ -275,7 +275,13 @@ async def run_review_cli(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from app.core.exceptions import AnalysisError, GitHubMCPError, LLMError
+    from app.core.exceptions import (
+        AnalysisError,
+        ConfigurationError,
+        GitHubMCPError,
+        LLMError,
+    )
+    from app.core.tracing import configure_tracing
     from app.llm import LLMConfigurationError
     from app.llm import build_client as default_build_client
     from app.services.code_analyzer import CodeAnalyzerService as DefaultCodeAnalyzerService
@@ -315,7 +321,8 @@ async def run_review_cli(args: argparse.Namespace) -> int:
             settings, model=args.model, role_models=args.role_model
         )
         client = client_factory(effective_settings)
-    except (ValueError, LLMConfigurationError) as exc:
+        tracer = configure_tracing(effective_settings)
+    except (ValueError, LLMConfigurationError, ConfigurationError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
@@ -355,6 +362,9 @@ async def run_review_cli(args: argparse.Namespace) -> int:
     except (GitHubMCPError, LLMError, AnalysisError) as exc:
         print(f"Review failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if tracer:
+            await asyncio.to_thread(tracer.flush)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:

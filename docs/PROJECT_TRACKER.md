@@ -4,7 +4,7 @@ The single source of truth for this project: what we are building, how, what is
 done, what is left, and where to resume. Any person or agent should be able to
 read this file alone and continue the work.
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-31
 
 ---
 
@@ -13,10 +13,10 @@ read this file alone and continue the work.
 | | |
 |---|---|
 | **Current phase** | Phase 2: modernize the core |
-| **Active task** | `P3-03` (read-only PR code tools for specialists plus a finding verifier, both off by default) is `doing` on `feat/p3-03-tools-and-verifier`. Code and tests are done; it stays `doing` until a live `--mode llm` eval comparison shows measured improvement |
-| **Next action** | Commit, push, and open the `P3-03` PR. Then run the live `--mode llm` eval with `LLM_ENABLE_CODE_TOOLS` and `LLM_ENABLE_VERIFIER` on versus off, and mark `P3-03` `done` only if it improves or revert it |
-| **Working branch** | `feat/p3-03-tools-and-verifier` (in squad worktree, off `main` `8c7b210`). Start each new task on its own branch from `main` |
-| **Blockers** | None. Owner approved running repo code on 2026-11-12. Use `uv` for everything (`uv sync`, `uv run`). If an install fails on a Windows cache file lock, retry or set a different `UV_CACHE_DIR` |
+| **Active task** | `P3-05` (Langfuse tracing, brought forward so the paid eval runs are recorded) is `doing` on `feat/p3-05-langfuse-tracing`. Code and tests are done, in review as a PR. `P3-01`, `P2-06` and `P3-03` stay `doing` until the paid `--mode llm` runs |
+| **Next action** | Langfuse Cloud keys are set and the free connection check passed. `D-19` is accepted. Owner: choose two models and a spending limit. Then two or three `--mode llm --trace --case <id>` cases to check cost; the full two-model comparison; and tools/verifier on versus off |
+| **Working branch** | `feat/p3-05-langfuse-tracing` (off `main` `ad004fb`). Start each new task on its own branch from `main` |
+| **Blockers** | The paid runs need the owner's keys, models and limit. Use `uv` for everything (`uv sync`, `uv run`). On an Intel Mac `uv sync` fails: the locked `cryptography` 50 has no wheel for it and the source build needs OpenSSL. Workaround used, for the local `.venv` only: install the exported lock with `cryptography==46.0.3`, then use `.venv/bin/python`. If an install fails on a Windows cache file lock, retry or set a different `UV_CACHE_DIR` |
 | **Working rule** | Parallel agents don't edit this file. The coordinating session records their results |
 
 ---
@@ -196,13 +196,14 @@ baselines. Routing ships only if it cuts cost without a meaningful drop in recal
 | D-16 | Send only metadata to a third-party classifier by default (paths, sizes, languages, rule hits). Sending diff text is opt-in, and never for private repos without the repo owner's consent | Owner accepted the recommendation | 2026-11-12 |
 | D-18 | Eval scoring keeps unweighted counts and also reports false positives at high severity and above separately. In `llm` mode the combined score (rules plus model) is kept, and model-only recall and pass rate and the gain over rules alone are reported next to it | Owner accepted the recommendation. `D-13` and `D-14` need what the model adds over the rules | 2026-11-25 |
 | D-17 | License the project under Apache-2.0 (`LICENSE`, copyright 2026 Samuel Oshin) | Owner's choice: permissive, with an explicit patent grant | 2026-11-15 |
+| D-19 | Eval scoring rules from `P3-01` (see `evals/scoring.py` docstring): each case is a JSON label file plus a `.diff`; a finding matches a label on category, file, line within 2 and a whole-word keyword (line-less findings match by keyword and are counted separately); one-to-one matching; every unmatched finding is an FP in the strict numbers, and a duplicate only when it matches the same label as a matched finding; unfinished reviews never pass; a critical bug must not be approved and a clean change must not be rejected; `--model` applies to every role and drops fallbacks; cost is unknown if any call has no price and a lower bound if any call failed | Accepted by the owner before any paid run, so every model is judged by rules set in advance | 2026-12-31 |
+| D-20 | Use Langfuse Cloud for traces and eval experiments, optional and off by default. Keep our own scorer. Prompts and output (the PR's code) are sent only with `LANGFUSE_CAPTURE_CONTENT=true`; eval runs with `--trace` always include them, because the cases are synthetic | Owner's choice. Adds a standard tool for tracing and experiments without replacing deterministic scoring. Follows `D-16` on code leaving the machine | 2026-12-31 |
 
 ### Proposed: need the owner's answer
 
 | ID | Question | Recommendation |
 |---|---|---|
 | D-08 | Where will the demo be hosted? | Deferred. Decide during Phase 3 |
-| D-19 | Eval scoring rules proposed in `P3-01` (see `evals/scoring.py` docstring) | Accept: each case is a JSON label file plus a `.diff`; a finding matches a label on category, file, line within 2 and a whole-word keyword (line-less findings match by keyword and are counted separately); one-to-one matching; every unmatched finding is an FP in the strict numbers, and a duplicate only when it matches the same label as a matched finding; unfinished reviews never pass; a critical bug must not be approved and a clean change must not be rejected; `--model` applies to every role and drops fallbacks; cost is unknown if any call has no price and a lower bound if any call failed |
 
 ---
 
@@ -302,7 +303,7 @@ in CI, and the README is accurate.
 | P3-02 | todo | Run evals in CI and fail on regressions | P3-01 | A deliberate regression fails CI |
 | P3-03 | doing | Add specialist agents with read-only code tools, plus a verifier for findings | P3-01 | Eval shows measured improvement, or the change is reverted |
 | P3-04 | todo | Add a real MCP server exposing the review tools | Phase 2 | Works from an MCP client |
-| P3-05 | todo | Add tracing plus token and cost metrics per review, and use prompt caching | Phase 2 | A review shows its trace, tokens and cost |
+| P3-05 | doing | Add tracing plus token and cost metrics per review, and use prompt caching. Tracing built on `feat/p3-05-langfuse-tracing`: `app/core/tracing.py`, instrumentation in the model layer, and `evals.run --trace` (`evals/experiment.py`), see `D-20`. The free connection check against Langfuse Cloud passed. Still open: a live check of model calls, tokens and cost, and prompt caching | Phase 2 | A review shows its trace, tokens and cost |
 | P3-06 | todo | Persist runs and task state | Phase 2 | Task status survives a restart |
 | P3-08 | todo | Add the router interface and rule routing from section 4, with hard floors and fail-to-top-tier behaviour | P3-01 | Tests prove hard floors and failure behaviour. Each review records route, reason and cost. Evals compare routed, always-strong and always-cheap runs |
 | P3-09 | todo | Add classifier routing with Jev as an optional, replaceable implementation | P3-08, D-15, D-16 | Runs and falls back with Jev disabled or down. Evals show lower cost without a meaningful recall drop, or the feature stays off |
@@ -316,7 +317,7 @@ Keep this honest. It records what has actually been proven.
 
 | Check | State | Notes |
 |---|---|---|
-| Test suite | Passing 2026-12-09 | On `feat/p2-14-diff-chunking-and-signal`: **1469 passed** (including 52 new tests in `tests/test_p214_chunking_and_signal.py`). LLM, GitHub and push calls are mocked; no real provider was called |
+| Test suite | Passing 2026-12-31 | On `feat/p3-05-langfuse-tracing`: **1553 passed** (29 new in `tests/test_p305_tracing.py`; 1524 on `main` `ad004fb`), on a local environment with `cryptography` 46.0.3 instead of the locked 50.0.2. LLM, GitHub, push and Langfuse calls are mocked; no real provider was called |
 | App startup | Starts in-process | `/`, `/health` (`healthy`), `/ready` and the agent card return 200, with or without `SECRET_KEY`. Real GitHub and LLM calls tested 2026-11-15 through `/rpc` `analyze_pr` on two providers (`P1-05`), and on 2026-12-08 through the GitHub Action (`action.yml` / `.github/workflows/pr-review.yml`) on PR #28 using `openai-compatible:anthropic/claude-haiku-5-5` via OpenRouter (posting 27 inline review threads and failing closed as `Incomplete` at `LLM_MAX_DIFF_CHUNKS=8`); the `/webhooks/github` and A2A push paths are still untested against live services |
 | Docker | Passing 2026-11-12 | From `.env.example` copied to `.env`, `docker compose up --build` reached `healthy` (Docker 29.8). `/health` returned 200 from this app. The container runs as `appuser` with no Node.js. Tested on host port 8010, because another local service holds 8000 |
 | CI | Passing 2026-11-13 | Green on GitHub for PR #2 at `549f481` (ruff, pytest with coverage, `pip-audit`). GitGuardian also passed |
@@ -324,7 +325,7 @@ Keep this honest. It records what has actually been proven.
 | Ruff | Passing | `ruff check .` is clean with the rules in `pyproject.toml`. `ruff format` is not enforced yet (`P2-09`) |
 | mypy | 88 errors | 88 on `feat/p2-03-inline-pr-review` on 2026-12-08 (`mypy app`; 0 errors in all new/modified files). Lenient config in `pyproject.toml`, not in CI (`P2-09`) |
 | Bandit | **Not run** | Never installed successfully |
-| `pip-audit` | Done 2026-12-08 | Full audit of every locked package, dev included: no known vulnerabilities (`filelock` bumped `4.2.10` -> `4.3.3`). `F-15` is resolved by the dependency refresh |
+| `pip-audit` | Done 2026-12-31 | Full audit of every locked package, dev and the `tracing` extra included: no known vulnerabilities |
 | Secret scan | Partial | Pattern scan of history found one JWT, which expired 2025-11-02. Use a dedicated scanner in CI |
 | Telex and Render reachability | **Inconclusive** | Hosts did not resolve from the agent's environment, which may be a network limit |
 | Findings | Static only | Treat "Read" findings as strong, but confirm each with a test when fixing it |
@@ -334,6 +335,27 @@ Keep this honest. It records what has actually been proven.
 ## 9. Session log
 
 Newest first. Keep entries short.
+
+### 2026-12-31: `P3-05` free connection check against Langfuse Cloud passed (still `doing`)
+
+- **Done:** ran `python -m evals.run --mode fake --trace` and read the data back through the Langfuse
+  API: 30 dataset items, one experiment with 30 cases, 30 traces and 246 scores (240 per case, 6 for
+  the run), matching the local report. The owner accepted `D-19`.
+- **Not verified:** fake mode bypasses the model layer, so no model-call span, token count or cost
+  has been seen in Langfuse. That needs `--mode llm`. A real PR review has not been traced either.
+
+### 2026-12-31: `P3-05` Langfuse tracing and eval experiments built (still `doing`)
+
+- **Done:** `P3-03` merged earlier as PR #32. New `tracing` extra (`langfuse>=5`), `LANGFUSE_*`
+  settings, one trace per review with its model requests and tool calls, on the server and the
+  CLI runner. `evals.run --trace` syncs the cases to a Langfuse dataset and records the run as an
+  experiment with per-case and run scores; it stops before any model call if Langfuse can't be
+  reached, and stops paying if a case can't be saved. CI installs and audits the extra.
+- **Verified:** 1553 passed, ruff clean, mypy clean on the two new modules, `pip-audit` clean. The
+  tests that code, output and provider errors are withheld fail when redaction is switched off.
+- **Not verified:** nothing was sent to Langfuse Cloud, so the traces, costs and experiment view
+  have not been seen there. CI has not run on the branch. No independent review yet. The Docker
+  image and GitHub Action don't install the extra.
 
 ### 2026-12-09: `P3-03` read-only code tools and finding verifier implemented (still `doing`)
 

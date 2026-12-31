@@ -130,11 +130,26 @@ All settings are environment variables (or `.env`). [`.env.example`](.env.exampl
 | `CORS_ALLOWED_ORIGINS` | no | Comma-separated `scheme://host[:port]`, lowercased. Empty sends no CORS headers; `*` is refused |
 | `JSONRPC_MAX_BATCH_SIZE` | no | Most calls per JSON-RPC batch, 1-100, default 10 |
 | `PUBLIC_BASE_URL` | no | Optional external `scheme://host[:port]` advertised in agent card interfaces behind a reverse proxy |
+| `LANGFUSE_ENABLED` | no | Default `false`. Sends review traces to Langfuse; needs the two keys below and `uv sync --extra tracing` (see [Tracing](#tracing)) |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | for tracing | Project keys, and the URL of its region (default EU, `https://cloud.langfuse.com`) or your own server |
+| `LANGFUSE_CAPTURE_CONTENT` | no | Default `false`. Also sends prompts, which contain the PR's code, and model output |
 | `ENVIRONMENT`, `PORT`, `LOG_LEVEL`, `LOG_FORMAT`, `HOST_PORT` | no | See `.env.example` |
 
 Switching provider is a configuration change only, for example
 `LLM_MODEL=anthropic:claude-sonnet-5-5` plus `ANTHROPIC_API_KEY`. The model IDs in
 `.env.example` are examples; the default there is provisional.
+
+### Tracing
+
+Optional and off by default. With `LANGFUSE_ENABLED=true`, each review becomes one
+[Langfuse](https://langfuse.com) trace holding its model requests and tool calls, with
+tokens, cost and timings. By default a trace carries metadata only: repository, PR
+number, status, verdict, finding counts, tool names and model names. Set
+`LANGFUSE_CAPTURE_CONTENT=true` to add prompts and model output; that sends the PR's code
+to Langfuse, so don't use it on a private repository without its owner's consent.
+
+The server and the CLI runner support it. The Docker image and the GitHub Action don't
+install the package. Tests: `tests/test_p305_tracing.py`.
 
 ## API
 
@@ -295,6 +310,7 @@ uv run python -m evals.run --mode rules                  # rule checks only, no 
 uv run python -m evals.run --mode fake                   # scripted model, tests the harness, free
 uv run python -m evals.run --mode llm                    # your configured model, costs money
 uv run python -m evals.run --mode llm --model <provider>:<model-id> --out evals/results/a.json
+uv run python -m evals.run --mode llm --trace            # also record the run in Langfuse
 uv run python -m evals.run --compare evals/results/a.json evals/results/b.json
 uv run python -m evals.run --from-cases evals/results/a.cases.jsonl   # a stopped run
 ```
@@ -308,6 +324,12 @@ uv run python -m evals.run --from-cases evals/results/a.cases.jsonl   # a stoppe
   Every case is also saved to `<out>.cases.jsonl` as it finishes; the file is removed
   when the run completes. Ctrl-C writes a report of the finished cases, marked partial.
   After a crash, `--from-cases` builds it. The case in progress is lost.
+- `--trace` (with `--extra tracing` and the `LANGFUSE_*` keys) records the run as a
+  Langfuse experiment: one trace per case with its scores, plus the run's totals, so
+  models can be compared side by side. The harness still does the scoring. The cases are
+  synthetic, so prompts and model output are always included, and
+  `LANGFUSE_ENABLED` is not needed. A run stops before any model call if Langfuse can't
+  be reached.
 - Measured: precision and recall (overall and per category), false-positive rate on
   clean changes, verdict accuracy (a seeded critical bug must not be approved, a clean
   change must not be rejected), incomplete and failed reviews (counted separately, never
@@ -359,6 +381,7 @@ that only mentions `eval()` and `yaml.load`. No LLM results are published yet.
 ## Development
 
 ```bash
+uv sync --all-extras                   # includes tracing, as CI does
 uv run pytest                          # tests (LLM, GitHub and push calls are mocked)
 uv run pytest --cov=app                # with coverage
 uv run ruff check .                    # lint
@@ -385,8 +408,8 @@ tests/
 Not built yet; see the [tracker](docs/PROJECT_TRACKER.md):
 
 - Prompt-injection defences (`P2-06`).
-- Published LLM precision and recall and evals in CI (`P3-02`), an MCP server, tracing
-  and cost metrics, persisted runs and model routing (Phase 3).
+- Published LLM precision and recall and evals in CI (`P3-02`), an MCP server,
+  prompt caching, persisted runs and model routing (Phase 3).
 - Not tested yet: the `/webhooks/github` path against real GitHub, and the
   push-notification path against a real receiver. Real reviews ran via `/rpc` on two
   providers (Google, and OpenRouter through `openai-compatible`) on 2026-11-15, and via

@@ -17,11 +17,14 @@ from typing import Any, TypeVar
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, ToolOutput
 from pydantic_ai import exceptions as pai_errors
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.settings import ModelSettings
 
 from app.core.exceptions import LLMError
+from app.core.tracing import current_tracer
 from app.llm.errors import (
     LLMAuthError,
     LLMConfigurationError,
@@ -135,6 +138,17 @@ def capabilities_of(model: Model) -> ModelCapabilities:
     )
 
 
+def _instrumentation() -> list[Instrumentation]:
+    """Trace the agent run, its model requests and tool calls when tracing is on (P3-05)."""
+    tracer = current_tracer()
+    if tracer is None:
+        return []
+    settings = InstrumentationSettings(
+        tracer_provider=tracer.provider, include_content=tracer.capture_content
+    )
+    return [Instrumentation(settings=settings)]
+
+
 class PydanticAIClient:
     """`LLMClient` backed by Pydantic AI agents, one model (or fallback chain) per role."""
 
@@ -222,11 +236,13 @@ class PydanticAIClient:
             self.require(role, tools=True)
         agent: Agent[None, Any] = Agent(
             self._models[role],
+            name=role.value,
             output_type=self._output_spec(role, output_type, bool(tools)),
             instructions=instructions,
             tools=list(tools),
             model_settings=self._model_settings,
             retries={"output": OUTPUT_RETRIES},
+            capabilities=_instrumentation(),
         )
         started = time.perf_counter()
         try:
