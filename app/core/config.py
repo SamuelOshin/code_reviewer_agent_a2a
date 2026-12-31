@@ -143,6 +143,16 @@ class Settings(BaseSettings):
     OPENAI_COMPATIBLE_BASE_URL: str = ""
     OPENAI_COMPATIBLE_API_KEY: str = ""
 
+    # Optional review tracing to Langfuse (P3-05). Needs `uv sync --extra tracing`.
+    LANGFUSE_ENABLED: bool = False
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    # Region or self-hosted URL (EU cloud by default)
+    LANGFUSE_BASE_URL: str = "https://cloud.langfuse.com"
+    # Also send prompts and model output. Prompts contain the PR's code, so leave this
+    # off for private repositories unless their owner agreed.
+    LANGFUSE_CAPTURE_CONTENT: bool = False
+
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
@@ -235,6 +245,17 @@ class Settings(BaseSettings):
                 "LLM_MIN_SEVERITY must be one of: info, low, medium, high, critical"
             )
         return normalized
+
+    @field_validator("LANGFUSE_BASE_URL")
+    @classmethod
+    def _valid_langfuse_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not _ORIGIN_RE.match(cleaned.lower()):
+            raise ValueError("LANGFUSE_BASE_URL must be scheme://host[:port] with no path")
+        local = re.match(r"^http://(localhost|127\.0\.0\.1)(:|$)", cleaned.lower())
+        if not cleaned.lower().startswith("https://") and not local:
+            raise ValueError("LANGFUSE_BASE_URL must be https (http only for localhost)")
+        return cleaned
 
     @model_validator(mode="after")
     def _budget_below_blocking_timeout(self) -> "Settings":

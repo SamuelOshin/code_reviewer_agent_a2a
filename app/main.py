@@ -10,6 +10,7 @@ Main FastAPI application with:
 - Agent card serving
 """
 
+import asyncio
 import ipaddress
 import json
 import logging
@@ -25,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.logging import setup_logging
+from app.core.tracing import configure_tracing
 from app.models.a2a import build_v03_agent_card, build_v1_agent_card
 from app.routes import a2a_tasks, health, jsonrpc, webhooks
 from app.services.code_analyzer import CodeAnalyzerService
@@ -54,6 +56,10 @@ async def lifespan(app: FastAPI):
     logger.info(f"LLM Provider: {settings.LLM_PROVIDER} ({settings.LLM_MODEL})")
     logger.info(f"GitHub Token: {'✓ Configured' if settings.GITHUB_TOKEN else '✗ Not configured'}")
     
+    # Bad tracing settings stop startup, like every other setting
+    tracer = configure_tracing(settings)
+    logger.info(f"Tracing: {'Langfuse' if tracer else 'off'}")
+
     # Initialize JSON-RPC handler
     jsonrpc_handler = JSONRPCHandler()
     
@@ -73,6 +79,8 @@ async def lifespan(app: FastAPI):
     
     # Shutdown
     logger.info("Shutting down Code Review Agent...")
+    if tracer:
+        await asyncio.to_thread(tracer.flush)
     logger.info("Cleanup complete")
 
 

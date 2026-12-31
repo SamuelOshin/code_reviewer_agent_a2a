@@ -4,6 +4,7 @@
     uv run python -m evals.run --mode fake                   # free, scripted model
     uv run python -m evals.run --mode llm                    # configured model, costs money
     uv run python -m evals.run --mode llm --model <provider>:<model-id> --out run.json
+    uv run python -m evals.run --mode llm --trace            # also record it in Langfuse
     uv run python -m evals.run --compare first.json second.json
     uv run python -m evals.run --from-cases run.cases.jsonl   # report of a stopped run
 
@@ -41,9 +42,11 @@ for _name, _value in _UNUSED_REQUIRED_SETTINGS.items():
     os.environ.setdefault(_name, _value)
 
 from app.core.config import settings  # noqa: E402
+from app.core.exceptions import ConfigurationError  # noqa: E402
+from app.core.tracing import build_tracer, set_tracer  # noqa: E402
 from app.llm import LLMClient, LLMConfigurationError, Role, build_client  # noqa: E402
 from app.utils.diff_chunker import chunk_diff  # noqa: E402
-from evals import harness, partial  # noqa: E402
+from evals import experiment, harness, partial  # noqa: E402
 from evals.dataset import DatasetError, load_cases  # noqa: E402
 from evals.fake import EmptyClient, FakeClient  # noqa: E402
 from evals.report import SCHEMA_VERSION, build_report, compare_markdown, summary_markdown  # noqa: E402
@@ -112,12 +115,19 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         help="llm mode: model for one role (repeatable)",
     )
     parser.add_argument("--line-tolerance", type=int, default=DEFAULT_LINE_TOLERANCE)
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="record the run as a Langfuse experiment, prompts and model output included",
+    )
     parser.add_argument("--verbose", action="store_true", help="show the app's INFO logs")
     args = parser.parse_args(argv)
     if args.compare is not None and len(args.compare) < 2:
         parser.error("--compare needs at least two reports")
     if args.mode != "llm" and (args.model is not None or args.role_model):
         parser.error("--model and --role-model only apply to --mode llm")
+    if args.trace and not args.mode:
+        parser.error("--trace only applies to --mode")
     if args.line_tolerance < 0:
         parser.error("--line-tolerance cannot be negative")
     if args.from_cases and args.case:
@@ -219,6 +229,10 @@ def _run(args: argparse.Namespace) -> int:
         client = EmptyClient() if args.mode == "rules" else FakeClient(())
     config["models_by_role"] = {role.value: client.model_name(role) for role in Role}
 
+    # Before the saved-cases file: missing keys or an absent package stop the run here.
+    # The cases are synthetic, so their content is recorded whatever the app's setting
+    tracer = build_tracer(settings, capture_content=True) if args.trace else None
+
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out = args.out or RESULTS_DIR / f"{args.mode}-{stamp}.json"
     saved = out.with_suffix(CASES_SUFFIX)
@@ -238,11 +252,23 @@ def _run(args: argparse.Namespace) -> int:
         show(result)
 
     try:
-        results = asyncio.run(
-            harness.run_cases(cases, args.mode, client_for, args.line_tolerance, finished)
-        )
+        if tracer:
+            set_tracer(tracer)
+            run_name = f"{client.model_name(Role.SECURITY)} {stamp}"
+            results = experiment.run_traced(
+                tracer, cases, args.mode, run_name, config, client_for,
+                args.line_tolerance, finished,
+            )
+        else:
+            results = asyncio.run(
+                harness.run_cases(cases, args.mode, client_for, args.line_tolerance, finished)
+            )
         report = build_report(results, cases, args.mode, config)
         code = _publish(report, out)
+    except experiment.TracedRunError as e:
+        saved.unlink()  # no case ran
+        print(str(e), file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print(f"Interrupted. Finished cases are in {saved}.", file=sys.stderr)
         _report_saved(saved, out)
@@ -253,6 +279,8 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         raise
+    finally:
+        set_tracer(None)
     saved.unlink()
     return code
 
@@ -304,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             out = args.out or args.from_cases.with_name(f"{name}.json")
             return _report_saved(args.from_cases, out)
         return _run(args)
-    except (DatasetError, LLMConfigurationError, ValueError) as e:
+    except (DatasetError, LLMConfigurationError, ConfigurationError, ValueError) as e:
         print(str(e), file=sys.stderr)
         return 2
     finally:

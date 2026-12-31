@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from app.core.config import settings
 from app.core.errors import new_error_id, pr_ref
 from app.core.exceptions import AnalysisError, GitHubMCPError, LLMError
+from app.core.tracing import trace_review
 from app.llm.errors import LLMRateLimitError
 from app.models.analysis import (
     AnalysisStatus,
@@ -252,6 +253,12 @@ class CodeAnalyzerService:
         Reuses the single GitHub PR fetch so inline review callers can anchor
         findings to diff hunks without refetching the PR.
         """
+        with trace_review() as span:
+            result, parsed_diffs = await self._review(pr_url)
+            span.finish(result)
+            return result, parsed_diffs
+
+    async def _review(self, pr_url: str) -> tuple[CodeAnalysisResult, list[FileDiff]]:
         start_time = time.monotonic()
 
         try:
